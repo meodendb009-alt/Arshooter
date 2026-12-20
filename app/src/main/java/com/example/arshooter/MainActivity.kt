@@ -6,14 +6,22 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.text.InputType
 import android.view.*
 import android.widget.*
 import com.google.ar.core.*
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -25,7 +33,8 @@ import kotlin.random.Random
 class Enemy(var x: Float, var y: Float, var z: Float) {
     var sx = 0f; var sy = 0f; var sr = -1f; var d = 0f
 }
-class Dot(val x: Float, val y: Float, val r: Float)
+// kind: 0 địch AI, 1 đối thủ ảo, 2 đối thủ thật (Cloud Anchors)
+class Dot(val x: Float, val y: Float, val r: Float, val kind: Int, val d: Float = 0f)
 
 class MainActivity : Activity(), GLSurfaceView.Renderer {
     private var session: Session? = null
@@ -38,12 +47,65 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     private var vh = 1
     private var viewportChanged = false
     private val enemies = mutableListOf<Enemy>()
-    @Volatile private var hp = 100
-    @Volatile private var score = 0
-    @Volatile private var dots: List<Dot> = emptyList()
     private var last = System.nanoTime()
     private var spawnT = 0f
     private var blocked = false
+    private var lastShot = 0L
+    private var camPose: Pose? = null
+
+    // ----- Trạng thái game -----
+    @Volatile private var mode = 0          // 0 menu, 1 một người, 2 online
+    @Volatile private var hp = 100
+    @Volatile private var score = 0
+    @Volatile private var result = 0        // online: 0 đang chơi, 1 thắng, 2 thua
+    @Volatile private var dots: List<Dot> = emptyList()
+
+    // ----- Online -----
+    @Volatile private var myHits = 0
+    @Volatile private var myYaw = 0f
+    @Volatile private var myPitch = 0f
+    @Volatile private var oppYaw = 0f
+    @Volatile private var oppPitch = 0f
+    @Volatile private var oppHits = 0
+    @Volatile private var oppConnected = false
+    @Volatile private var netMsg = ""
+    @Volatile private var roomCode = ""
+    @Volatile private var myId = ""
+    @Volatile private var isHost = false
+    @Volatile private var dbUrl = ""
+    @Volatile private var netRunning = false
+    @Volatile private var netGen = 0
+    private var startYaw = 0f
+    private var startYawSet = false
+    private var oppSx = 0f
+    private var oppSy = 0f
+    private var oppSr = -1f
+
+    // ----- Cùng phòng thật (Cloud Anchors) -----
+    @Volatile private var shared = false
+    @Volatile private var sharedState = 0   // 0 không dùng, 1 quét/chờ, 2 đang tải/nhận mốc, 3 sẵn sàng
+    @Volatile private var sharedAnchor: Anchor? = null
+    @Volatile private var sharedErr = ""
+    @Volatile private var scanStartMs = 0L
+    @Volatile private var resolving = false
+    @Volatile private var lastResolveFail = 0L
+    @Volatile private var myPx = 0f
+    @Volatile private var myPy = 0f
+    @Volatile private var myPz = 0f
+    @Volatile private var myRdy = 0
+    @Volatile private var oppPx = 0f
+    @Volatile private var oppPy = 0f
+    @Volatile private var oppPz = 0f
+    @Volatile private var oppRdy = 0
+
+    // ----- Giao diện -----
+    private lateinit var menuScroll: ScrollView
+    private lateinit var fireBtn: View
+    private lateinit var exitBtn: Button
+    private lateinit var anchorBtn: Button
+    private lateinit var urlInput: EditText
+    private lateinit var codeInput: EditText
+    private lateinit var statusTv: TextView
 
     private fun fb(a: FloatArray): FloatBuffer =
         ByteBuffer.allocateDirect(a.size * 4).order(ByteOrder.nativeOrder())
@@ -52,6 +114,8 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     private val quad = fb(floatArrayOf(-1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f))
     private val uvIn = fb(floatArrayOf(0f, 1f, 0f, 0f, 1f, 1f, 1f, 0f))
     private val uvOut = fb(FloatArray(8))
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -71,14 +135,33 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         val root = FrameLayout(this)
         root.addView(glView)
         root.addView(Overlay())
-        val fire = Button(this).apply {
-            text = "BẮN"; textSize = 20f
-            setTextColor(Color.WHITE); setBackgroundColor(Color.RED)
-            setOnClickListener { fire() }
+
+        fireBtn = FireButton()
+        fireBtn.visibility = View.GONE
+        root.addView(fireBtn, FrameLayout.LayoutParams(dp(100), dp(100), Gravity.BOTTOM or Gravity.END)
+            .apply { setMargins(0, 0, dp(20), dp(28)) })
+
+        exitBtn = Button(this).apply {
+            text = "THOÁT"; textSize = 14f
+            setTextColor(Color.WHITE); setBackgroundColor(Color.DKGRAY)
+            visibility = View.GONE
+            setOnClickListener { leaveGame() }
         }
-        root.addView(fire, FrameLayout.LayoutParams(300, 300, Gravity.BOTTOM or Gravity.END)
-            .apply { setMargins(0, 0, 60, 80) })
+        root.addView(exitBtn, FrameLayout.LayoutParams(dp(90), dp(48), Gravity.BOTTOM or Gravity.START)
+            .apply { setMargins(dp(20), 0, 0, dp(28)) })
+
+        anchorBtn = Button(this).apply {
+            text = "ĐẶT MỐC"; textSize = 16f
+            setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(30, 110, 220))
+            visibility = View.GONE
+            setOnClickListener { glView.queueEvent { placeAnchor() } }
+        }
+        root.addView(anchorBtn, FrameLayout.LayoutParams(dp(150), dp(56), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            .apply { setMargins(0, 0, 0, dp(40)) })
+
+        buildMenu(root)
         setContentView(root)
+
         if (oldLog != null) {
             prefs.edit().remove("log").apply()
             blocked = true
@@ -86,6 +169,450 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         }
     }
 
+    // ---------- Rung khi bắn ----------
+    private fun buzz() {
+        try {
+            val vib: Vibrator? = getSystemService(Vibrator::class.java)
+            if (vib == null) return
+            if (Build.VERSION.SDK_INT >= 26) {
+                vib.vibrate(VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(25)
+            }
+        } catch (e: Exception) { }
+    }
+
+    // ---------- Nút bắn: tròn, có biểu tượng đạn, giữ để bắn liên thanh ----------
+    inner class FireButton : View(this@MainActivity) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var down = false
+        private val ui = android.os.Handler(android.os.Looper.getMainLooper())
+        private val tick = object : Runnable {
+            override fun run() {
+                if (!down) return
+                if (mode != 0) { fire(); buzz() }
+                ui.postDelayed(this, 200)
+            }
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    down = true
+                    invalidate()
+                    ui.removeCallbacks(tick)
+                    ui.post(tick)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    down = false
+                    ui.removeCallbacks(tick)
+                    invalidate()
+                }
+            }
+            return true
+        }
+
+        override fun onDraw(c: Canvas) {
+            val w = width.toFloat(); val h = height.toFloat()
+            val cx = w / 2f; val cy = h / 2f
+            val r = min(w, h) / 2f - 4f
+            paint.style = Paint.Style.FILL
+            paint.color = if (down) Color.rgb(140, 20, 20) else Color.rgb(225, 45, 45)
+            c.drawCircle(cx, cy, r, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = r * 0.09f
+            paint.color = Color.WHITE
+            c.drawCircle(cx, cy, r * 0.9f, paint)
+
+            // viên đạn
+            paint.style = Paint.Style.FILL
+            paint.color = Color.WHITE
+            val bw = r * 0.36f
+            val bh = r * 0.95f
+            val left = cx - bw / 2f
+            val right = cx + bw / 2f
+            val top = cy - bh / 2f
+            val bottom = cy + bh / 2f
+            val path = Path()
+            path.moveTo(left, bottom)
+            path.lineTo(left, top + bw)
+            path.quadTo(left, top + bw * 0.2f, cx, top)
+            path.quadTo(right, top + bw * 0.2f, right, top + bw)
+            path.lineTo(right, bottom)
+            path.close()
+            c.drawPath(path, paint)
+            paint.color = if (down) Color.rgb(140, 20, 20) else Color.rgb(225, 45, 45)
+            c.drawRect(left, cy + bh * 0.12f, right, cy + bh * 0.2f, paint)
+        }
+    }
+
+    // ---------- Menu ----------
+    private fun buildMenu(root: FrameLayout) {
+        val cfg = getSharedPreferences("cfg", MODE_PRIVATE)
+        val menu = LinearLayout(this)
+        menu.orientation = LinearLayout.VERTICAL
+        menu.gravity = Gravity.CENTER
+        menu.setPadding(dp(24), dp(24), dp(24), dp(24))
+
+        fun lp(top: Int) = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(top) }
+
+        fun label(t: String): TextView {
+            val tv = TextView(this)
+            tv.text = t; tv.setTextColor(Color.WHITE); tv.textSize = 15f; tv.gravity = Gravity.CENTER
+            return tv
+        }
+
+        fun btn(title: String, action: () -> Unit): Button {
+            val bt = Button(this)
+            bt.text = title
+            bt.setOnClickListener { action() }
+            return bt
+        }
+
+        val title = TextView(this)
+        title.text = "AR SHOOTER"; title.textSize = 30f
+        title.setTextColor(Color.GREEN); title.gravity = Gravity.CENTER
+        menu.addView(title)
+
+        menu.addView(btn("CHƠI 1 NGƯỜI") { startGame(1) }, lp(20))
+        menu.addView(label("Chơi online 2 người (qua Internet)"), lp(28))
+        menu.addView(label("Dán địa chỉ Firebase Database vào ô dưới:"), lp(4))
+
+        urlInput = EditText(this)
+        urlInput.hint = "https://...firebasedatabase.app"
+        urlInput.setText(cfg.getString("url", ""))
+        urlInput.setTextColor(Color.WHITE); urlInput.setHintTextColor(Color.GRAY)
+        urlInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        urlInput.setSingleLine(true)
+        menu.addView(urlInput, lp(6))
+
+        menu.addView(btn("TẠO PHÒNG (đối thủ ảo)") { onHost(false) }, lp(12))
+        menu.addView(btn("TẠO PHÒNG CÙNG PHÒNG THẬT") { onHost(true) }, lp(8))
+        menu.addView(label("(Cùng phòng thật cần khóa API Google trong AndroidManifest)"), lp(2))
+
+        codeInput = EditText(this)
+        codeInput.hint = "Mã phòng (4 số)"
+        codeInput.setTextColor(Color.WHITE); codeInput.setHintTextColor(Color.GRAY)
+        codeInput.inputType = InputType.TYPE_CLASS_NUMBER
+        codeInput.setSingleLine(true)
+        menu.addView(codeInput, lp(12))
+
+        menu.addView(btn("VÀO PHÒNG") { onJoin() }, lp(6))
+
+        statusTv = TextView(this)
+        statusTv.textSize = 15f; statusTv.setTextColor(Color.YELLOW); statusTv.gravity = Gravity.CENTER
+        menu.addView(statusTv, lp(16))
+
+        menuScroll = ScrollView(this)
+        menuScroll.isFillViewport = true
+        menuScroll.setBackgroundColor(Color.argb(235, 12, 16, 24))
+        menuScroll.addView(menu, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(menuScroll, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun setStatus(msg: String) {
+        runOnUiThread { statusTv.text = msg }
+    }
+
+    private fun readUrl(): String? {
+        val u = urlInput.text.toString().trim()
+        if (!u.startsWith("https://")) {
+            setStatus("Cần dán địa chỉ Firebase Database (bắt đầu bằng https://)")
+            return null
+        }
+        return u.trimEnd('/')
+    }
+
+    private fun onHost(sharedRoom: Boolean) {
+        val u = readUrl() ?: return
+        beginOnline(u, "", true, sharedRoom)
+    }
+
+    private fun onJoin() {
+        val u = readUrl() ?: return
+        val c = codeInput.text.toString().trim()
+        if (c.length != 4) { setStatus("Nhập mã phòng gồm 4 số"); return }
+        beginOnline(u, c, false, false)
+    }
+
+    // ---------- Bắt đầu / thoát game ----------
+    private fun enableCloud() {
+        try {
+            val s = session ?: return
+            val cfg = s.config
+            cfg.cloudAnchorMode = Config.CloudAnchorMode.ENABLED
+            s.configure(cfg)
+        } catch (e: Exception) {
+            sharedErr = "Không bật được Cloud Anchors: ${e.message}"
+        }
+    }
+
+    private fun resetShared() {
+        try { sharedAnchor?.detach() } catch (e: Exception) { }
+        sharedAnchor = null
+        sharedErr = ""
+        scanStartMs = 0L
+        resolving = false
+        myRdy = 0; oppRdy = 0
+        myPx = 0f; myPy = 0f; myPz = 0f
+    }
+
+    private fun startGame(m: Int) {
+        glView.queueEvent {
+            enemies.clear()
+            hp = 100; score = 0; myHits = 0; oppHits = 0; result = 0
+            oppSr = -1f; startYawSet = false; spawnT = 0f
+            dots = emptyList()
+            resetShared()
+            if (m != 2) shared = false
+            sharedState = if (m == 2 && shared) 1 else 0
+            if (m == 2 && shared) enableCloud()
+            mode = m
+        }
+        runOnUiThread {
+            menuScroll.visibility = View.GONE
+            fireBtn.visibility = View.VISIBLE
+            exitBtn.visibility = View.VISIBLE
+        }
+    }
+
+    private fun leaveGame() {
+        val wasOnline = mode == 2
+        val code = roomCode
+        val id = myId
+        val host = isHost
+        netRunning = false
+        netGen++
+        mode = 0
+        if (wasOnline && code.isNotEmpty()) {
+            Thread {
+                try {
+                    if (host) http("DELETE", "/rooms/$code.json", null)
+                    else http("DELETE", "/rooms/$code/$id.json", null)
+                } catch (e: Exception) { }
+            }.start()
+        }
+        glView.queueEvent {
+            enemies.clear()
+            hp = 100; score = 0; myHits = 0; oppHits = 0; result = 0
+            oppSr = -1f; startYawSet = false
+            oppConnected = false
+            dots = emptyList()
+            resetShared()
+            sharedState = 0
+        }
+        netMsg = ""
+        runOnUiThread {
+            menuScroll.visibility = View.VISIBLE
+            fireBtn.visibility = View.GONE
+            exitBtn.visibility = View.GONE
+            anchorBtn.visibility = View.GONE
+            statusTv.text = ""
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (mode != 0) leaveGame() else super.onBackPressed()
+    }
+
+    // ---------- Cloud Anchors ----------
+    // Chủ phòng: đặt mốc tại chỗ đang đứng rồi tải lên Google
+    private fun placeAnchor() {
+        if (sharedState != 1 || !isHost) return
+        val s = session ?: return
+        val cp = camPose ?: return
+        try {
+            val a = s.createAnchor(cp)
+            sharedAnchor = a
+            sharedState = 2
+            sharedErr = ""
+            s.hostCloudAnchorAsync(a, 1) { id: String?, st: Anchor.CloudAnchorState ->
+                if (st == Anchor.CloudAnchorState.SUCCESS && id != null) {
+                    sharedState = 3
+                    publishAnchorId(id)
+                } else {
+                    try { a.detach() } catch (e: Exception) { }
+                    sharedAnchor = null
+                    sharedState = 1
+                    scanStartMs = System.currentTimeMillis() - 8000L
+                    sharedErr = "Tải mốc lỗi: $st"
+                }
+            }
+        } catch (e: Exception) {
+            sharedState = 1
+            sharedErr = "Lỗi đặt mốc: ${e.message}"
+        }
+    }
+
+    private fun publishAnchorId(id: String) {
+        val code = roomCode
+        Thread {
+            try {
+                http("PUT", "/rooms/$code/anchorId.json", "\"$id\"")
+            } catch (e: Exception) {
+                sharedErr = "Không gửi được mã mốc: ${e.message}"
+            }
+        }.start()
+    }
+
+    // Người vào phòng: nhận mốc từ Google dựa vào những gì camera nhìn thấy
+    private fun resolveAnchor(id: String) {
+        val s = session ?: return
+        try {
+            s.resolveCloudAnchorAsync(id) { a: Anchor?, st: Anchor.CloudAnchorState ->
+                if (st == Anchor.CloudAnchorState.SUCCESS && a != null) {
+                    sharedAnchor = a
+                    sharedState = 3
+                    sharedErr = ""
+                } else {
+                    resolving = false
+                    sharedState = 1
+                    lastResolveFail = System.currentTimeMillis()
+                    sharedErr = "Chưa nhận ra khu vực ($st), đang thử lại..."
+                }
+            }
+        } catch (e: Exception) {
+            resolving = false
+            sharedState = 1
+            lastResolveFail = System.currentTimeMillis()
+            sharedErr = "Lỗi nhận mốc: ${e.message}"
+        }
+    }
+
+    // ---------- Mạng (Firebase Realtime Database qua REST) ----------
+    private fun http(method: String, path: String, body: String?): String {
+        val c = URL(dbUrl + path).openConnection() as HttpURLConnection
+        c.requestMethod = method
+        c.connectTimeout = 4000
+        c.readTimeout = 4000
+        if (body != null) {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toByteArray()) }
+        }
+        val code = c.responseCode
+        val stream = if (code in 200..299) c.inputStream else c.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        c.disconnect()
+        if (code !in 200..299) throw RuntimeException("HTTP $code")
+        return text
+    }
+
+    private fun beginOnline(url: String, codeIn: String, host: Boolean, sharedHost: Boolean) {
+        getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("url", url).apply()
+        setStatus("Đang kết nối...")
+        dbUrl = url
+        isHost = host
+        netGen++
+        val gen = netGen
+        Thread {
+            try {
+                val id = if (host) "p1" else "p2"
+                var code = codeIn
+                val initJson = JSONObject()
+                    .put("yaw", 0.0).put("pitch", 0.0).put("hits", 0).put("seq", 0)
+                    .put("px", 0.0).put("py", 0.0).put("pz", 0.0).put("rdy", 0).toString()
+                var sharedRoom = sharedHost
+                if (host) {
+                    var tries = 0
+                    while (true) {
+                        code = (1000 + Random.nextInt(9000)).toString()
+                        if (http("GET", "/rooms/$code.json", null).trim() == "null") break
+                        tries++
+                        if (tries >= 5) { setStatus("Không tạo được phòng, thử lại"); return@Thread }
+                    }
+                    http("PUT", "/rooms/$code/$id.json", initJson)
+                    if (sharedHost) http("PUT", "/rooms/$code/shared.json", "true")
+                } else {
+                    val room = http("GET", "/rooms/$code.json", null).trim()
+                    if (room == "null") { setStatus("Không tìm thấy phòng $code"); return@Thread }
+                    val rj = JSONObject(room)
+                    if (rj.has("p2")) { setStatus("Phòng đã đầy"); return@Thread }
+                    sharedRoom = rj.has("shared")
+                    http("PUT", "/rooms/$code/$id.json", initJson)
+                }
+                if (gen != netGen) return@Thread
+                roomCode = code
+                myId = id
+                shared = sharedRoom
+                oppConnected = false
+                netMsg = ""
+                netRunning = true
+                runOnUiThread { startGame(2) }
+                netLoop(gen, code, id)
+            } catch (e: Exception) {
+                setStatus("Lỗi kết nối: ${e.message}. Kiểm tra địa chỉ và Rules của Firebase.")
+            }
+        }.start()
+    }
+
+    private fun netLoop(gen: Int, code: String, id: String) {
+        val other = if (id == "p1") "p2" else "p1"
+        var seq = 0
+        var tick = 0
+        var lastSeq = -1
+        var lastChange = System.currentTimeMillis()
+        while (netRunning && gen == netGen) {
+            try {
+                seq++
+                tick++
+                val me = JSONObject()
+                    .put("yaw", myYaw.toDouble())
+                    .put("pitch", myPitch.toDouble())
+                    .put("hits", myHits)
+                    .put("seq", seq)
+                    .put("px", myPx.toDouble())
+                    .put("py", myPy.toDouble())
+                    .put("pz", myPz.toDouble())
+                    .put("rdy", myRdy).toString()
+                http("PUT", "/rooms/$code/$id.json", me)
+                val txt = http("GET", "/rooms/$code/$other.json", null).trim()
+                val now = System.currentTimeMillis()
+                if (txt != "null" && txt.isNotEmpty()) {
+                    val o = JSONObject(txt)
+                    oppYaw = o.optDouble("yaw", 0.0).toFloat()
+                    oppPitch = o.optDouble("pitch", 0.0).toFloat()
+                    oppHits = o.optInt("hits", 0)
+                    oppPx = o.optDouble("px", 0.0).toFloat()
+                    oppPy = o.optDouble("py", 0.0).toFloat()
+                    oppPz = o.optDouble("pz", 0.0).toFloat()
+                    oppRdy = o.optInt("rdy", 0)
+                    val s = o.optInt("seq", -1)
+                    if (s != lastSeq) { lastSeq = s; lastChange = now }
+                    oppConnected = now - lastChange < 4000
+                } else {
+                    oppConnected = false
+                }
+
+                // Người vào phòng: lấy mã mốc do chủ phòng đăng lên
+                if (shared && !isHost && sharedState == 1 && !resolving &&
+                    tick % 7 == 0 && now - lastResolveFail > 3000) {
+                    val a = http("GET", "/rooms/$code/anchorId.json", null).trim()
+                    if (a != "null" && a.length > 2) {
+                        val anchorId = a.trim('"')
+                        resolving = true
+                        sharedState = 2
+                        glView.queueEvent { resolveAnchor(anchorId) }
+                    }
+                }
+                netMsg = ""
+                Thread.sleep(150)
+            } catch (e: InterruptedException) {
+                return
+            } catch (e: Exception) {
+                netMsg = "Lỗi mạng: ${e.message}"
+                try { Thread.sleep(1000) } catch (x: InterruptedException) { return }
+            }
+        }
+    }
+
+    // ---------- Vòng đời ----------
     private fun showError(msg: String) {
         runOnUiThread {
             android.app.AlertDialog.Builder(this)
@@ -195,53 +722,139 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         last = now
         val cam = frame.camera
         if (cam.trackingState != TrackingState.TRACKING) return
+        camPose = cam.pose
+        val m = mode
+        if (m == 0) { dots = emptyList(); return }
 
         val v = FloatArray(16); val p = FloatArray(16); val vp = FloatArray(16)
         cam.getViewMatrix(v, 0)
         cam.getProjectionMatrix(p, 0, 0.1f, 100f)
         Matrix.multiplyMM(vp, 0, p, 0, v, 0)
 
-        if (hp > 0) {
-            spawnT += dt
-            if (spawnT > 1.5f && enemies.size < 8) {
-                spawnT = 0f
-                val a = Random.nextFloat() * 2f * PI.toFloat()
-                val d = 3f + Random.nextFloat() * 2f
-                val w = cam.pose.transformPoint(
-                    floatArrayOf(d * sin(a), Random.nextFloat() * 0.8f - 0.4f, -d * cos(a)))
-                enemies.add(Enemy(w[0], w[1], w[2]))
+        if (m == 1) {
+            if (hp > 0) {
+                spawnT += dt
+                if (spawnT > 1.5f && enemies.size < 8) {
+                    spawnT = 0f
+                    val a = Random.nextFloat() * 2f * PI.toFloat()
+                    val d = 3f + Random.nextFloat() * 2f
+                    val w = cam.pose.transformPoint(
+                        floatArrayOf(d * sin(a), Random.nextFloat() * 0.8f - 0.4f, -d * cos(a)))
+                    enemies.add(Enemy(w[0], w[1], w[2]))
+                }
+                val iter = enemies.iterator()
+                while (iter.hasNext()) {
+                    val e = iter.next()
+                    val dx = cam.pose.tx() - e.x
+                    val dy = cam.pose.ty() - e.y
+                    val dz = cam.pose.tz() - e.z
+                    val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                    if (dist < 0.4f) { hp -= 10; iter.remove(); continue }
+                    val k = 0.35f * dt / dist
+                    e.x += dx * k; e.y += dy * k; e.z += dz * k
+                    e.d = dist
+                    val q = FloatArray(4)
+                    Matrix.multiplyMV(q, 0, vp, 0, floatArrayOf(e.x, e.y, e.z, 1f), 0)
+                    if (q[3] > 0f) {
+                        e.sx = (q[0] / q[3] + 1f) / 2f * vw
+                        e.sy = (1f - q[1] / q[3]) / 2f * vh
+                        e.sr = vw * 0.1f / max(dist, 0.3f) * 3f
+                    } else e.sr = -1f
+                }
             }
-            val iter = enemies.iterator()
-            while (iter.hasNext()) {
-                val e = iter.next()
-                val dx = cam.pose.tx() - e.x
-                val dy = cam.pose.ty() - e.y
-                val dz = cam.pose.tz() - e.z
-                val dist = sqrt(dx * dx + dy * dy + dz * dz)
-                if (dist < 0.4f) { hp -= 10; iter.remove(); continue }
-                val k = 0.35f * dt / dist
-                e.x += dx * k; e.y += dy * k; e.z += dz * k
-                e.d = dist
-                val q = FloatArray(4)
-                Matrix.multiplyMV(q, 0, vp, 0, floatArrayOf(e.x, e.y, e.z, 1f), 0)
-                if (q[3] > 0f) {
-                    e.sx = (q[0] / q[3] + 1f) / 2f * vw
-                    e.sy = (1f - q[1] / q[3]) / 2f * vh
-                    e.sr = vw * 0.1f / max(dist, 0.3f) * 3f
-                } else e.sr = -1f
+            val list = ArrayList<Dot>()
+            for (e in enemies) if (e.sr > 0f) list.add(Dot(e.sx, e.sy, e.sr, 0))
+            dots = list
+        } else {
+            // Hướng nhìn của mình (gửi cho đối thủ)
+            val z = cam.pose.zAxis
+            val fx = -z[0]; val fy = -z[1]; val fz = -z[2]
+            val yaw = atan2(fx, fz)
+            if (!startYawSet) { startYaw = yaw; startYawSet = true }
+            var rel = yaw - startYaw
+            val twoPi = 2f * PI.toFloat()
+            while (rel > PI.toFloat()) rel -= twoPi
+            while (rel < -PI.toFloat()) rel += twoPi
+            myYaw = rel
+            myPitch = asin(fy.coerceIn(-1f, 1f))
+
+            val list = ArrayList<Dot>()
+            if (!shared) {
+                // Đối thủ ảo: xuất hiện cách bạn 3m, hướng theo hướng họ quay
+                if (oppConnected && result == 0) {
+                    val bearing = startYaw + oppYaw
+                    val el = oppPitch
+                    val ox = cam.pose.tx() + 3f * cos(el) * sin(bearing)
+                    val oy = cam.pose.ty() + 3f * sin(el)
+                    val oz = cam.pose.tz() + 3f * cos(el) * cos(bearing)
+                    val q = FloatArray(4)
+                    Matrix.multiplyMV(q, 0, vp, 0, floatArrayOf(ox, oy, oz, 1f), 0)
+                    if (q[3] > 0f) {
+                        oppSx = (q[0] / q[3] + 1f) / 2f * vw
+                        oppSy = (1f - q[1] / q[3]) / 2f * vh
+                        oppSr = vw * 0.07f
+                        list.add(Dot(oppSx, oppSy, oppSr, 1))
+                    } else oppSr = -1f
+
+                    hp = 100 - 10 * oppHits
+                    if (hp <= 0) result = 2
+                    else if (100 - 10 * myHits <= 0) result = 1
+                } else {
+                    oppSr = -1f
+                }
+            } else {
+                // Cùng phòng thật: vị trí hai máy tính theo mốc Cloud Anchor chung
+                if (scanStartMs == 0L) scanStartMs = System.currentTimeMillis()
+                val an = sharedAnchor
+                if (an != null && sharedState == 3 && an.trackingState == TrackingState.TRACKING) {
+                    val apose = an.pose
+                    val relPos = apose.inverse().transformPoint(
+                        floatArrayOf(cam.pose.tx(), cam.pose.ty(), cam.pose.tz()))
+                    myPx = relPos[0]; myPy = relPos[1]; myPz = relPos[2]
+                    myRdy = 1
+                    if (oppConnected && oppRdy == 1 && result == 0) {
+                        val wp = apose.transformPoint(floatArrayOf(oppPx, oppPy, oppPz))
+                        val q = FloatArray(4)
+                        Matrix.multiplyMV(q, 0, vp, 0, floatArrayOf(wp[0], wp[1], wp[2], 1f), 0)
+                        if (q[3] > 0.2f) {
+                            oppSx = (q[0] / q[3] + 1f) / 2f * vw
+                            oppSy = (1f - q[1] / q[3]) / 2f * vh
+                            oppSr = max(24f, 0.3f * p[5] * vh / 2f / q[3])
+                            list.add(Dot(oppSx, oppSy, oppSr, 2, q[3]))
+                        } else oppSr = -1f
+
+                        hp = 100 - 10 * oppHits
+                        if (hp <= 0) result = 2
+                        else if (100 - 10 * myHits <= 0) result = 1
+                    } else {
+                        oppSr = -1f
+                    }
+                } else {
+                    myRdy = 0
+                    oppSr = -1f
+                }
             }
+            dots = list
         }
-        dots = enemies.filter { it.sr > 0 }.map { Dot(it.sx, it.sy, it.sr) }
     }
 
     private fun fire() {
         glView.queueEvent {
-            if (hp <= 0) return@queueEvent
+            val m = mode
+            val t = System.nanoTime()
+            if (m == 0 || t - lastShot < 180_000_000L) return@queueEvent
             val cx = vw / 2f; val cy = vh / 2f
-            val hit = enemies
-                .filter { it.sr > 0 && hypot(it.sx - cx, it.sy - cy) < it.sr }
-                .minByOrNull { it.d }
-            if (hit != null) { enemies.remove(hit); score++ }
+            if (m == 1) {
+                if (hp <= 0) return@queueEvent
+                lastShot = t
+                val hit = enemies
+                    .filter { it.sr > 0 && hypot(it.sx - cx, it.sy - cy) < it.sr }
+                    .minByOrNull { it.d }
+                if (hit != null) { enemies.remove(hit); score++ }
+            } else if (result == 0 && oppConnected && oppSr > 0f) {
+                lastShot = t
+                if (hypot(oppSx - cx, oppSy - cy) < oppSr) myHits++
+            }
         }
     }
 
@@ -250,38 +863,133 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
-            if (hp <= 0 && e.action == MotionEvent.ACTION_DOWN) {
-                glView.queueEvent { enemies.clear(); hp = 100; score = 0 }
+            if (e.action == MotionEvent.ACTION_DOWN) {
+                if (mode == 1 && hp <= 0) {
+                    glView.queueEvent { enemies.clear(); hp = 100; score = 0 }
+                } else if (mode == 2 && result != 0) {
+                    leaveGame()
+                }
             }
             return true
         }
 
+        private fun bar(c: Canvas, x: Float, y: Float, w: Float, h: Float, pct: Int, col: Int, label: String, u: Float) {
+            p.style = Paint.Style.FILL
+            p.color = Color.DKGRAY; c.drawRect(x, y, x + w, y + h, p)
+            p.color = col; c.drawRect(x, y, x + w * pct / 100f, y + h, p)
+            p.color = Color.WHITE; p.textSize = 34f * u; p.textAlign = Paint.Align.LEFT
+            c.drawText("$label: $pct%", x, y + h + 38f * u, p)
+        }
+
+        private fun center(c: Canvas, text: String, y: Float, size: Float, col: Int) {
+            p.style = Paint.Style.FILL
+            p.color = col; p.textSize = size; p.textAlign = Paint.Align.CENTER
+            c.drawText(text, width / 2f, y, p)
+            p.textAlign = Paint.Align.LEFT
+        }
+
+        private fun centerLines(c: Canvas, text: String, y: Float, size: Float, col: Int) {
+            var yy = y
+            for (line in text.split("\n")) {
+                center(c, line, yy, size, col)
+                yy += size * 1.35f
+            }
+        }
+
+        private fun sharedHint(): String {
+            if (!shared) return ""
+            if (sharedState == 3) {
+                return if (oppRdy == 1) "" else "Đã đồng bộ mốc!\nĐợi đối thủ đồng bộ..."
+            }
+            if (isHost) {
+                if (sharedState == 1) {
+                    if (scanStartMs == 0L) return "Giữ máy, đợi camera nhận diện..."
+                    val left = 8 - (System.currentTimeMillis() - scanStartMs) / 1000
+                    return if (left > 0) "Đi quanh phòng, quét sàn và tường\nCòn ${left}s nữa mới đặt được mốc"
+                    else "Đã quét đủ. Đứng chỗ dễ nhìn\nrồi bấm ĐẶT MỐC"
+                }
+                return "Đang tải mốc lên Google...\nGiữ yên máy, đừng che camera"
+            }
+            return if (sharedState == 1) "Đang chờ chủ phòng đặt mốc..."
+            else "Hướng camera về khu vực chủ phòng đã quét\nvà đi quanh chậm rãi để nhận ra mốc"
+        }
+
         override fun onDraw(c: Canvas) {
-            p.style = Paint.Style.FILL
-            p.color = Color.argb(200, 220, 50, 50)
-            for (d in dots) c.drawCircle(d.x, d.y, d.r, p)
+            val m = mode
 
-            val cx = width / 2f; val cy = height / 2f
-            p.color = Color.GREEN; p.style = Paint.Style.STROKE; p.strokeWidth = 4f
-            c.drawCircle(cx, cy, 40f, p)
-            c.drawLine(cx - 60, cy, cx + 60, cy, p)
-            c.drawLine(cx, cy - 60, cx, cy + 60, p)
+            // Nút ĐẶT MỐC: chỉ chủ phòng, sau khi quét đủ 8 giây
+            val showAnchor = m == 2 && shared && isHost && sharedState == 1 &&
+                scanStartMs != 0L && System.currentTimeMillis() - scanStartMs >= 8000L
+            val isShown = anchorBtn.visibility == View.VISIBLE
+            if (showAnchor != isShown) {
+                anchorBtn.post { anchorBtn.visibility = if (showAnchor) View.VISIBLE else View.GONE }
+            }
 
-            val h = hp.coerceAtLeast(0)
-            p.style = Paint.Style.FILL
-            p.color = Color.DKGRAY; c.drawRect(40f, 80f, 440f, 120f, p)
-            p.color = if (h > 30) Color.GREEN else Color.RED
-            c.drawRect(40f, 80f, 40f + 4f * h, 120f, p)
-            p.color = Color.WHITE; p.textSize = 44f
-            c.drawText("Máu: $h%", 40f, 170f, p)
-            c.drawText("Điểm: $score", 40f, 220f, p)
+            if (m != 0) {
+                val u = width / 1080f
+                for (d in dots) {
+                    if (d.kind == 2) {
+                        p.style = Paint.Style.FILL
+                        p.color = Color.argb(120, 40, 120, 255)
+                        c.drawCircle(d.x, d.y, d.r, p)
+                        p.style = Paint.Style.STROKE
+                        p.strokeWidth = 5f * u
+                        p.color = Color.rgb(90, 170, 255)
+                        c.drawCircle(d.x, d.y, d.r, p)
+                        p.style = Paint.Style.FILL
+                        p.color = Color.WHITE
+                        p.textSize = 30f * u
+                        p.textAlign = Paint.Align.CENTER
+                        c.drawText("ĐỐI THỦ " + String.format("%.1f", d.d) + "m", d.x, d.y - d.r - 14f * u, p)
+                        p.textAlign = Paint.Align.LEFT
+                    } else {
+                        p.style = Paint.Style.FILL
+                        p.color = if (d.kind == 1) Color.argb(210, 40, 120, 255) else Color.argb(200, 220, 50, 50)
+                        c.drawCircle(d.x, d.y, d.r, p)
+                    }
+                }
 
-            if (hp <= 0) {
-                p.textSize = 80f; p.textAlign = Paint.Align.CENTER
-                c.drawText("GAME OVER", width / 2f, height / 2f, p)
-                p.textSize = 40f
-                c.drawText("Chạm để chơi lại", width / 2f, height / 2f + 70, p)
-                p.textAlign = Paint.Align.LEFT
+                val cx = width / 2f; val cy = height / 2f
+                p.color = Color.GREEN; p.style = Paint.Style.STROKE; p.strokeWidth = 4f * u
+                c.drawCircle(cx, cy, 40f * u, p)
+                c.drawLine(cx - 60f * u, cy, cx + 60f * u, cy, p)
+                c.drawLine(cx, cy - 60f * u, cx, cy + 60f * u, p)
+
+                val h = hp.coerceIn(0, 100)
+                val myCol = if (h > 30) Color.GREEN else Color.RED
+                if (m == 1) {
+                    bar(c, 40f * u, 110f * u, 400f * u, 36f * u, h, myCol, "Máu", u)
+                    p.color = Color.WHITE; p.textSize = 34f * u; p.style = Paint.Style.FILL
+                    c.drawText("Điểm: $score", 40f * u, 110f * u + 36f * u + 80f * u, p)
+                    if (hp <= 0) {
+                        center(c, "GAME OVER", height / 2f, 80f * u, Color.WHITE)
+                        center(c, "Chạm để chơi lại", height / 2f + 70f * u, 40f * u, Color.WHITE)
+                    }
+                } else {
+                    bar(c, 40f * u, 110f * u, 400f * u, 36f * u, h, myCol, "Bạn", u)
+                    val oh = (100 - 10 * myHits).coerceIn(0, 100)
+                    bar(c, width - 440f * u, 110f * u, 400f * u, 36f * u, oh, Color.rgb(60, 140, 255), "Đối thủ", u)
+                    center(c, "Phòng: $roomCode", 250f * u, 34f * u, Color.YELLOW)
+                    if (result == 0 && !oppConnected) {
+                        val l1 = if (isHost) "Chờ đối thủ vào phòng..." else "Đang chờ kết nối với chủ phòng..."
+                        center(c, l1, height / 2f - 40f * u, 46f * u, Color.WHITE)
+                        center(c, "Mã phòng: $roomCode", height / 2f + 30f * u, 56f * u, Color.YELLOW)
+                    } else if (result == 0) {
+                        val hint = sharedHint()
+                        if (hint.isNotEmpty()) centerLines(c, hint, height * 0.3f, 38f * u, Color.WHITE)
+                    }
+                    if (result == 1) {
+                        center(c, "BẠN THẮNG!", height / 2f, 90f * u, Color.GREEN)
+                        center(c, "Chạm để về menu", height / 2f + 70f * u, 40f * u, Color.WHITE)
+                    } else if (result == 2) {
+                        center(c, "BẠN THUA", height / 2f, 90f * u, Color.RED)
+                        center(c, "Chạm để về menu", height / 2f + 70f * u, 40f * u, Color.WHITE)
+                    }
+                    val err = sharedErr
+                    if (err.isNotEmpty()) centerLines(c, err, height - 330f * u, 30f * u, Color.YELLOW)
+                    val msg = netMsg
+                    if (msg.isNotEmpty()) center(c, msg, height - 220f * u, 32f * u, Color.YELLOW)
+                }
             }
             postInvalidateOnAnimation()
         }
