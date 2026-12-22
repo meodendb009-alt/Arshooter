@@ -7,7 +7,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
@@ -46,8 +50,11 @@ import kotlin.random.Random
 
 class Enemy(var x: Float, var y: Float, var z: Float) {
     var sx = 0f; var sy = 0f; var sr = -1f; var d = 0f
+    var chewing = false
 }
-// kind: 0 địch AI, 1 đối thủ ảo, 2 đối thủ thật (Cloud Anchors)
+// Mũi tên cảnh báo ma ngoài màn hình (dx, dy là hướng trên màn hình)
+class Warn(val dx: Float, val dy: Float, val chewing: Boolean)
+// kind: 0 ma, 1 đối thủ ảo, 2 đối thủ thật (Cloud Anchors), 3 ma đang gặm máu
 class Dot(val x: Float, val y: Float, val r: Float, val kind: Int, val d: Float = 0f)
 
 class MainActivity : Activity(), GLSurfaceView.Renderer {
@@ -73,6 +80,11 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     @Volatile private var score = 0
     @Volatile private var result = 0        // online: 0 đang chơi, 1 thắng, 2 thua
     @Volatile private var dots: List<Dot> = emptyList()
+    @Volatile private var warns: List<Warn> = emptyList()
+    @Volatile private var alarmLevel = 0      // 0 yên, 1 ma tới gần, 2 ma đang gặm máu
+    @Volatile private var alarmInt = 0f
+    private var hpF = 100f
+    private var tone: ToneGenerator? = null
 
     // ----- Online -----
     @Volatile private var myHits = 0
@@ -194,17 +206,26 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     }
 
     // ---------- Rung khi bắn ----------
-    private fun buzz() {
+    private fun buzz(ms: Long = 25L) {
         try {
             val vib: Vibrator? = getSystemService(Vibrator::class.java)
             if (vib == null) return
             if (Build.VERSION.SDK_INT >= 26) {
-                vib.vibrate(VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE))
+                vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
-                vib.vibrate(25)
+                vib.vibrate(ms)
             }
         } catch (e: Exception) { }
+    }
+
+    // ---------- Báo động: bíp + rung ----------
+    private fun alarmFx(strong: Boolean) {
+        try {
+            if (tone == null) tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tone?.startTone(if (strong) ToneGenerator.TONE_PROP_BEEP2 else ToneGenerator.TONE_PROP_BEEP, if (strong) 200 else 100)
+        } catch (e: Exception) { }
+        if (strong) buzz(70L)
     }
 
     // ---------- Nút bắn: tròn, có biểu tượng đạn, giữ để bắn liên thanh ----------
@@ -395,6 +416,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             enemies.clear()
             hp = 100; score = 0; myHits = 0; oppHits = 0; result = 0
             oppSr = -1f; startYawSet = false; spawnT = 0f
+            hpF = 100f; alarmLevel = 0; warns = emptyList()
             dots = emptyList()
             resetShared()
             if (m != 2) { shared = false; syncManual = false }
@@ -432,6 +454,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             enemies.clear()
             hp = 100; score = 0; myHits = 0; oppHits = 0; result = 0
             oppSr = -1f; startYawSet = false
+            hpF = 100f; alarmLevel = 0; warns = emptyList()
             oppConnected = false
             dots = emptyList()
             resetShared()
@@ -718,6 +741,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     override fun onDestroy() {
         super.onDestroy()
         stopNearby()
+        try { tone?.release() } catch (e: Exception) { }
     }
 
     // ---------- Mạng (Firebase Realtime Database qua REST) ----------
@@ -979,6 +1003,9 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         Matrix.multiplyMM(vp, 0, p, 0, v, 0)
 
         if (m == 1) {
+            var lvl = 0
+            var inten = 0f
+            val wl = ArrayList<Warn>()
             if (hp > 0) {
                 spawnT += dt
                 if (spawnT > 1.5f && enemies.size < 8) {
@@ -989,17 +1016,25 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         floatArrayOf(d * sin(a), Random.nextFloat() * 0.8f - 0.4f, -d * cos(a)))
                     enemies.add(Enemy(w[0], w[1], w[2]))
                 }
-                val iter = enemies.iterator()
-                while (iter.hasNext()) {
-                    val e = iter.next()
+                var drain = 0f
+                var nearest = 99f
+                for (e in enemies) {
                     val dx = cam.pose.tx() - e.x
                     val dy = cam.pose.ty() - e.y
                     val dz = cam.pose.tz() - e.z
                     val dist = sqrt(dx * dx + dy * dy + dz * dz)
-                    if (dist < 0.4f) { hp -= 10; iter.remove(); continue }
-                    val k = 0.35f * dt / dist
-                    e.x += dx * k; e.y += dy * k; e.z += dz * k
                     e.d = dist
+                    if (dist > 0.8f) {
+                        // còn xa: bay lại gần
+                        e.chewing = false
+                        val k = 0.35f * dt / dist
+                        e.x += dx * k; e.y += dy * k; e.z += dz * k
+                    } else {
+                        // đã tới nơi: dừng lại gặm máu, mỗi con 1% mỗi giây
+                        e.chewing = true
+                        drain += 1f
+                    }
+                    if (dist < nearest) nearest = dist
                     val q = FloatArray(4)
                     Matrix.multiplyMV(q, 0, vp, 0, floatArrayOf(e.x, e.y, e.z, 1f), 0)
                     if (q[3] > 0f) {
@@ -1007,10 +1042,30 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         e.sy = (1f - q[1] / q[3]) / 2f * vh
                         e.sr = vw * 0.1f / max(dist, 0.3f) * 3f
                     } else e.sr = -1f
+                    if (dist < 3.5f) {
+                        val onScreen = e.sr > 0f && e.sx >= 0f && e.sx <= vw && e.sy >= 0f && e.sy <= vh
+                        if (!onScreen) {
+                            val ve = FloatArray(4)
+                            Matrix.multiplyMV(ve, 0, v, 0, floatArrayOf(e.x, e.y, e.z, 1f), 0)
+                            wl.add(Warn(ve[0], -ve[1], e.chewing))
+                        }
+                    }
+                }
+                if (drain > 0f) {
+                    hpF -= drain * dt
+                    if (hpF < 0f) hpF = 0f
+                    hp = ceil(hpF).toInt()
+                }
+                if (nearest < 99f) {
+                    lvl = if (drain > 0f) 2 else if (nearest < 2.5f) 1 else 0
+                    inten = if (lvl == 2) 1f else ((2.5f - nearest) / 2.5f).coerceIn(0f, 1f)
                 }
             }
+            alarmLevel = lvl
+            alarmInt = inten
+            warns = wl
             val list = ArrayList<Dot>()
-            for (e in enemies) if (e.sr > 0f) list.add(Dot(e.sx, e.sy, e.sr, 0))
+            for (e in enemies) if (e.sr > 0f) list.add(Dot(e.sx, e.sy, e.sr, if (e.chewing) 3 else 0))
             dots = list
         } else {
             // Hướng nhìn của mình (gửi cho đối thủ)
@@ -1112,7 +1167,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         override fun onTouchEvent(e: MotionEvent): Boolean {
             if (e.action == MotionEvent.ACTION_DOWN) {
                 if (mode == 1 && hp <= 0) {
-                    glView.queueEvent { enemies.clear(); hp = 100; score = 0 }
+                    glView.queueEvent { enemies.clear(); hp = 100; hpF = 100f; score = 0; alarmLevel = 0 }
                 } else if (mode == 2 && result != 0) {
                     leaveGame()
                 }
@@ -1122,10 +1177,21 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
         private val gRect = RectF()
         private val gPath = Path()
+        private val vigPaint = Paint()
+        private var lastAlarmFx = 0L
+        private var wasDead = false
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            val rad = hypot(w / 2f, h / 2f)
+            vigPaint.shader = RadialGradient(w / 2f, h / 2f, rad,
+                intArrayOf(Color.argb(0, 255, 0, 0), Color.argb(0, 255, 0, 0), Color.argb(240, 255, 0, 0)),
+                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+        }
 
         // Con ma dễ thương: thân trắng, mắt tròn, má hồng, bồng bềnh; bị ngắm trúng thì "giật mình"
-        private fun drawGhost(c: Canvas, x: Float, y: Float, r: Float, u: Float, aimed: Boolean) {
-            val t = System.currentTimeMillis() / 1000f
+        private fun drawGhost(c: Canvas, x0: Float, y: Float, r: Float, u: Float, aimed: Boolean, chewing: Boolean) {
+            val t = (System.currentTimeMillis() % 100000L) / 1000f
+            val x = x0 + (if (chewing) sin(t * 40f) * r * 0.03f else 0f)
             val bob = sin(t * 3f + x * 0.01f) * r * 0.06f
             val headR = r * 0.9f
             val bodyCy = y - r * 0.1f + bob
@@ -1152,7 +1218,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             c.drawPath(gPath, p)
             p.style = Paint.Style.STROKE
             p.strokeWidth = 4f * u
-            p.color = if (aimed) Color.rgb(255, 120, 150) else Color.rgb(170, 200, 255)
+            p.color = if (chewing) Color.rgb(255, 40, 40) else if (aimed) Color.rgb(255, 120, 150) else Color.rgb(170, 200, 255)
             c.drawPath(gPath, p)
 
             // mắt
@@ -1167,13 +1233,33 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             c.drawCircle(x - ex + er * 0.3f, ey - er * 0.3f, er * 0.35f, p)
             c.drawCircle(x + ex + er * 0.3f, ey - er * 0.3f, er * 0.35f, p)
 
+            if (chewing) {
+                // lông mày giận dữ
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = 4f * u
+                p.color = Color.rgb(40, 40, 60)
+                c.drawLine(x - ex - er * 1.3f, ey - er * 1.5f, x - ex + er * 1.3f, ey - er * 2.4f, p)
+                c.drawLine(x + ex + er * 1.3f, ey - er * 1.5f, x + ex - er * 1.3f, ey - er * 2.4f, p)
+                p.style = Paint.Style.FILL
+            }
+
             // má hồng
             p.color = Color.argb(150, 255, 140, 170)
             c.drawCircle(x - headR * 0.62f, bodyCy + headR * 0.22f, headR * 0.14f, p)
             c.drawCircle(x + headR * 0.62f, bodyCy + headR * 0.22f, headR * 0.14f, p)
 
             // miệng
-            if (aimed) {
+            if (chewing) {
+                // miệng há ra ngậm vào liên tục, có răng
+                val open = 0.5f + 0.5f * sin(t * 14f)
+                p.style = Paint.Style.FILL
+                p.color = Color.rgb(120, 10, 30)
+                gRect.set(x - headR * 0.24f, bodyCy + headR * 0.05f, x + headR * 0.24f, bodyCy + headR * (0.18f + 0.3f * open))
+                c.drawOval(gRect, p)
+                p.color = Color.WHITE
+                c.drawRect(x - headR * 0.16f, bodyCy + headR * 0.05f, x - headR * 0.06f, bodyCy + headR * 0.14f, p)
+                c.drawRect(x + headR * 0.06f, bodyCy + headR * 0.05f, x + headR * 0.16f, bodyCy + headR * 0.14f, p)
+            } else if (aimed) {
                 p.color = Color.rgb(40, 40, 60)
                 c.drawCircle(x, bodyCy + headR * 0.3f, headR * 0.1f, p)
             } else {
@@ -1184,6 +1270,74 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                 c.drawArc(gRect, 0f, 180f, false, p)
                 p.style = Paint.Style.FILL
             }
+        }
+
+        // Ngôi mộ hiện lên khi người chơi chết
+        private fun drawTomb(c: Canvas, u: Float, title: String, sub: String, hint: String) {
+            val cx = width / 2f
+            val tw = 380f * u
+            val th = 520f * u
+            val y0 = height * 0.40f - th / 2f
+            val bottom = y0 + th
+            val left = cx - tw / 2f
+            val right = cx + tw / 2f
+
+            // làm tối màn hình
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(165, 0, 0, 0)
+            c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+
+            // gò đất
+            p.color = Color.rgb(105, 72, 44)
+            gRect.set(cx - tw * 0.75f, bottom - 40f * u, cx + tw * 0.75f, bottom + 70f * u)
+            c.drawOval(gRect, p)
+
+            // bia mộ (đỉnh tròn)
+            gPath.reset()
+            gPath.moveTo(left, bottom)
+            gPath.lineTo(left, y0 + tw / 2f)
+            gRect.set(left, y0, right, y0 + tw)
+            gPath.arcTo(gRect, 180f, 180f)
+            gPath.lineTo(right, bottom)
+            gPath.close()
+            p.color = Color.rgb(160, 160, 172)
+            c.drawPath(gPath, p)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 8f * u
+            p.color = Color.rgb(95, 95, 108)
+            c.drawPath(gPath, p)
+
+            // thập tự
+            p.strokeWidth = 14f * u
+            p.strokeCap = Paint.Cap.ROUND
+            c.drawLine(cx, y0 + 50f * u, cx, y0 + 150f * u, p)
+            c.drawLine(cx - 36f * u, y0 + 86f * u, cx + 36f * u, y0 + 86f * u, p)
+            p.strokeCap = Paint.Cap.BUTT
+
+            // chữ R.I.P
+            p.style = Paint.Style.FILL
+            p.color = Color.rgb(70, 70, 82)
+            p.textSize = 92f * u
+            p.textAlign = Paint.Align.CENTER
+            p.isFakeBoldText = true
+            c.drawText("R.I.P", cx, y0 + 262f * u, p)
+            p.isFakeBoldText = false
+            if (sub.isNotEmpty()) {
+                p.textSize = 42f * u
+                c.drawText(sub, cx, y0 + 330f * u, p)
+            }
+            p.textAlign = Paint.Align.LEFT
+
+            // cỏ phía trước
+            p.color = Color.rgb(60, 130, 60)
+            gRect.set(cx - tw * 0.7f, bottom - 26f * u, cx + tw * 0.7f, bottom + 30f * u)
+            c.drawOval(gRect, p)
+
+            // con ma nhỏ đắc thắng bay trên mộ
+            drawGhost(c, cx + tw * 0.62f, y0 + 40f * u, 62f * u, u, false, false)
+
+            center(c, title, bottom + 120f * u, 50f * u, Color.WHITE)
+            center(c, hint, bottom + 185f * u, 38f * u, Color.LTGRAY)
         }
 
         private fun bar(c: Canvas, x: Float, y: Float, w: Float, h: Float, pct: Int, col: Int, label: String, u: Float) {
@@ -1247,6 +1401,24 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
             if (m != 0) {
                 val u = width / 1080f
+                val tNow = System.currentTimeMillis()
+                val ts = (tNow % 100000L) / 1000f
+                val lvl = if (m == 1 && hp > 0) alarmLevel else 0
+                if (lvl > 0) {
+                    // báo động đỏ: viền màn hình đỏ nhấp nháy, nhanh hơn khi ma đang gặm
+                    val pulse = 0.55f + 0.45f * sin(ts * (if (lvl == 2) 12f else 6f))
+                    val inten = if (lvl == 2) 1f else alarmInt * 0.75f
+                    vigPaint.alpha = (255f * inten * pulse).toInt().coerceIn(0, 255)
+                    c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), vigPaint)
+                    val gap = if (lvl == 2) 450L else 1000L
+                    if (tNow - lastAlarmFx > gap) {
+                        lastAlarmFx = tNow
+                        alarmFx(lvl == 2)
+                    }
+                }
+                val dead = (m == 1 && hp <= 0) || (m == 2 && result == 2)
+                if (dead && !wasDead) buzz(400L)
+                wasDead = dead
                 val aimX = width / 2f
                 val aimY = height / 2f
                 for (d in dots) {
@@ -1269,7 +1441,35 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         p.color = Color.argb(210, 40, 120, 255)
                         c.drawCircle(d.x, d.y, d.r, p)
                     } else {
-                        drawGhost(c, d.x, d.y, d.r, u, hypot(d.x - aimX, d.y - aimY) < d.r)
+                        drawGhost(c, d.x, d.y, d.r, u, hypot(d.x - aimX, d.y - aimY) < d.r, d.kind == 3)
+                    }
+                }
+
+                if (lvl > 0) {
+                    val ws = warns
+                    for (w in ws) {
+                        val len = sqrt(w.dx * w.dx + w.dy * w.dy)
+                        val ux = if (len < 0.05f) 0f else w.dx / len
+                        val uy = if (len < 0.05f) 1f else w.dy / len
+                        val ax = width / 2f + ux * width * 0.36f
+                        val ay = height / 2f + uy * height * 0.33f
+                        val l2 = 48f * u
+                        val wd = 30f * u
+                        gPath.reset()
+                        gPath.moveTo(ax + ux * l2, ay + uy * l2)
+                        gPath.lineTo(ax - ux * l2 * 0.3f - uy * wd, ay - uy * l2 * 0.3f + ux * wd)
+                        gPath.lineTo(ax - ux * l2 * 0.3f + uy * wd, ay - uy * l2 * 0.3f - ux * wd)
+                        gPath.close()
+                        p.style = Paint.Style.FILL
+                        p.color = if (w.chewing) Color.rgb(255, 40, 40) else Color.rgb(255, 170, 0)
+                        c.drawPath(gPath, p)
+                    }
+                    if (lvl == 2) {
+                        val flash = sin(ts * 10f) > 0f
+                        center(c, "CẢNH BÁO! MA ĐANG GẶM MÁU!", height * 0.2f, 46f * u,
+                            if (flash) Color.WHITE else Color.rgb(255, 60, 60))
+                    } else {
+                        center(c, "Ma đang tới gần!", height * 0.2f, 42f * u, Color.YELLOW)
                     }
                 }
 
@@ -1285,10 +1485,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                     bar(c, 40f * u, 110f * u, 400f * u, 36f * u, h, myCol, "Máu", u)
                     p.color = Color.WHITE; p.textSize = 34f * u; p.style = Paint.Style.FILL
                     c.drawText("Điểm: $score", 40f * u, 110f * u + 36f * u + 80f * u, p)
-                    if (hp <= 0) {
-                        center(c, "GAME OVER", height / 2f, 80f * u, Color.WHITE)
-                        center(c, "Chạm để chơi lại", height / 2f + 70f * u, 40f * u, Color.WHITE)
-                    }
+                    if (hp <= 0) drawTomb(c, u, "BẠN BỊ MA GẶM MẤT RỒI!", "Điểm: $score", "Chạm để chơi lại")
                 } else {
                     bar(c, 40f * u, 110f * u, 400f * u, 36f * u, h, myCol, "Bạn", u)
                     val oh = (100 - 10 * myHits).coerceIn(0, 100)
@@ -1306,8 +1503,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         center(c, "BẠN THẮNG!", height / 2f, 90f * u, Color.GREEN)
                         center(c, "Chạm để về menu", height / 2f + 70f * u, 40f * u, Color.WHITE)
                     } else if (result == 2) {
-                        center(c, "BẠN THUA", height / 2f, 90f * u, Color.RED)
-                        center(c, "Chạm để về menu", height / 2f + 70f * u, 40f * u, Color.WHITE)
+                        drawTomb(c, u, "BẠN THUA RỒI!", "", "Chạm để về menu")
                     }
                     val err = sharedErr
                     if (err.isNotEmpty()) centerLines(c, err, height - 330f * u, 30f * u, Color.YELLOW)
