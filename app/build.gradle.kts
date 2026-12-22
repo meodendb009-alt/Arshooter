@@ -25,4 +25,5 @@ android {
 
 dependencies {
     implementation("com.google.ar:core:1.44.0")
+    implementation("com.google.android.gms:play-services-nearby:19.1.0")
 }
