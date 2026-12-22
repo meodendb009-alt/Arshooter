@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
@@ -19,6 +20,19 @@ import android.text.InputType
 import android.view.*
 import android.widget.*
 import com.google.ar.core.*
+import com.google.android.gms.nearby.Nearby
+import com.google.android.gms.nearby.connection.AdvertisingOptions
+import com.google.android.gms.nearby.connection.ConnectionInfo
+import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
+import com.google.android.gms.nearby.connection.ConnectionResolution
+import com.google.android.gms.nearby.connection.ConnectionsClient
+import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
+import com.google.android.gms.nearby.connection.DiscoveryOptions
+import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback
+import com.google.android.gms.nearby.connection.Payload
+import com.google.android.gms.nearby.connection.PayloadCallback
+import com.google.android.gms.nearby.connection.PayloadTransferUpdate
+import com.google.android.gms.nearby.connection.Strategy
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -98,6 +112,16 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     @Volatile private var oppPz = 0f
     @Volatile private var oppRdy = 0
 
+    // ----- Bluetooth (Nearby Connections) + đồng bộ thủ công -----
+    @Volatile private var syncManual = false
+    @Volatile private var useNearby = false
+    @Volatile private var nearbyEndpoint: String? = null
+    @Volatile private var lastRecv = 0L
+    private var connClient: ConnectionsClient? = null
+    private var pendingNearby = 0
+    private var wantCode = ""
+    private val SERVICE_ID = "com.example.arshooter.duel"
+
     // ----- Giao diện -----
     private lateinit var menuScroll: ScrollView
     private lateinit var fireBtn: View
@@ -154,7 +178,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             text = "ĐẶT MỐC"; textSize = 16f
             setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(30, 110, 220))
             visibility = View.GONE
-            setOnClickListener { glView.queueEvent { placeAnchor() } }
+            setOnClickListener { glView.queueEvent { if (syncManual) manualSync() else placeAnchor() } }
         }
         root.addView(anchorBtn, FrameLayout.LayoutParams(dp(150), dp(56), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             .apply { setMargins(0, 0, 0, dp(40)) })
@@ -277,8 +301,20 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         title.setTextColor(Color.GREEN); title.gravity = Gravity.CENTER
         menu.addView(title)
 
-        menu.addView(btn("CHƠI 1 NGƯỜI") { startGame(1) }, lp(20))
-        menu.addView(label("Chơi online 2 người (qua Internet)"), lp(28))
+        menu.addView(btn("CHƠI 1 NGƯỜI") { stopNearby(); startGame(1) }, lp(20))
+
+        menu.addView(label("Chơi 2 người qua Bluetooth (không cần Internet)"), lp(28))
+        menu.addView(btn("TẠO PHÒNG BLUETOOTH") { beginNearby(true) }, lp(8))
+
+        codeInput = EditText(this)
+        codeInput.hint = "Mã phòng (4 số)"
+        codeInput.setTextColor(Color.WHITE); codeInput.setHintTextColor(Color.GRAY)
+        codeInput.inputType = InputType.TYPE_CLASS_NUMBER
+        codeInput.setSingleLine(true)
+        menu.addView(codeInput, lp(12))
+        menu.addView(btn("VÀO PHÒNG BLUETOOTH") { beginNearby(false) }, lp(6))
+
+        menu.addView(label("Chơi online qua Internet"), lp(28))
         menu.addView(label("Dán địa chỉ Firebase Database vào ô dưới:"), lp(4))
 
         urlInput = EditText(this)
@@ -292,15 +328,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         menu.addView(btn("TẠO PHÒNG (đối thủ ảo)") { onHost(false) }, lp(12))
         menu.addView(btn("TẠO PHÒNG CÙNG PHÒNG THẬT") { onHost(true) }, lp(8))
         menu.addView(label("(Cùng phòng thật cần khóa API Google trong AndroidManifest)"), lp(2))
-
-        codeInput = EditText(this)
-        codeInput.hint = "Mã phòng (4 số)"
-        codeInput.setTextColor(Color.WHITE); codeInput.setHintTextColor(Color.GRAY)
-        codeInput.inputType = InputType.TYPE_CLASS_NUMBER
-        codeInput.setSingleLine(true)
-        menu.addView(codeInput, lp(12))
-
-        menu.addView(btn("VÀO PHÒNG") { onJoin() }, lp(6))
+        menu.addView(btn("VÀO PHÒNG (Internet)") { onJoin() }, lp(12))
 
         statusTv = TextView(this)
         statusTv.textSize = 15f; statusTv.setTextColor(Color.YELLOW); statusTv.gravity = Gravity.CENTER
@@ -369,9 +397,9 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             oppSr = -1f; startYawSet = false; spawnT = 0f
             dots = emptyList()
             resetShared()
-            if (m != 2) shared = false
+            if (m != 2) { shared = false; syncManual = false }
             sharedState = if (m == 2 && shared) 1 else 0
-            if (m == 2 && shared) enableCloud()
+            if (m == 2 && shared && !syncManual) enableCloud()
             mode = m
         }
         runOnUiThread {
@@ -386,10 +414,13 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         val code = roomCode
         val id = myId
         val host = isHost
+        val viaNearby = useNearby
         netRunning = false
         netGen++
         mode = 0
-        if (wasOnline && code.isNotEmpty()) {
+        stopNearby()
+        useNearby = false
+        if (wasOnline && !viaNearby && code.isNotEmpty()) {
             Thread {
                 try {
                     if (host) http("DELETE", "/rooms/$code.json", null)
@@ -485,6 +516,210 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         }
     }
 
+    // ---------- Đồng bộ thủ công (không cần Internet) ----------
+    // Hai người đứng sát nhau, cùng nhìn một hướng, cùng bấm ĐỒNG BỘ.
+    // Mốc chung = vị trí hiện tại + hướng nhìn ngang của camera (trục đứng theo trọng lực).
+    private fun manualSync() {
+        if (sharedState != 1 || !syncManual) return
+        val s = session ?: return
+        val cp = camPose ?: return
+        try {
+            val z = cp.zAxis
+            val fx = -z[0]
+            val fz = -z[2]
+            val n = sqrt(fx * fx + fz * fz)
+            if (n < 0.3f) {
+                sharedErr = "Hãy cầm máy nhìn thẳng về phía trước\n(đừng chúc xuống hoặc ngửa lên)"
+                return
+            }
+            val a = atan2(-fx / n, -fz / n)
+            val rot = floatArrayOf(0f, sin(a / 2f), 0f, cos(a / 2f))
+            val pose = Pose(floatArrayOf(cp.tx(), cp.ty(), cp.tz()), rot)
+            sharedAnchor = s.createAnchor(pose)
+            sharedErr = ""
+            sharedState = 3
+        } catch (e: Exception) {
+            sharedErr = "Lỗi đồng bộ: ${e.message}"
+        }
+    }
+
+    // ---------- Bluetooth (Google Nearby Connections) ----------
+    private fun nearbyPerms(): Array<String> {
+        val l = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 33) {
+            l.add("android.permission.BLUETOOTH_SCAN")
+            l.add("android.permission.BLUETOOTH_ADVERTISE")
+            l.add("android.permission.BLUETOOTH_CONNECT")
+            l.add("android.permission.NEARBY_WIFI_DEVICES")
+        } else if (Build.VERSION.SDK_INT >= 31) {
+            l.add("android.permission.BLUETOOTH_SCAN")
+            l.add("android.permission.BLUETOOTH_ADVERTISE")
+            l.add("android.permission.BLUETOOTH_CONNECT")
+            l.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        } else {
+            l.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return l.toTypedArray()
+    }
+
+    private fun beginNearby(hostRole: Boolean) {
+        if (!hostRole && codeInput.text.toString().trim().length != 4) {
+            setStatus("Nhập mã phòng gồm 4 số")
+            return
+        }
+        pendingNearby = if (hostRole) 1 else 2
+        val perms = nearbyPerms()
+        if (perms.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+            runNearby()
+        } else {
+            setStatus("Hãy cho phép quyền Bluetooth / thiết bị lân cận")
+            requestPermissions(perms, 2)
+        }
+    }
+
+    private fun runNearby() {
+        val role = pendingNearby
+        pendingNearby = 0
+        if (role == 0) return
+        stopNearby()
+        val client = Nearby.getConnectionsClient(this)
+        connClient = client
+        netGen++
+        if (role == 1) {
+            val code = (1000 + Random.nextInt(9000)).toString()
+            roomCode = code
+            wantCode = code
+            isHost = true
+            setStatus("Đang mở phòng $code...\nBáo mã này cho người kia rồi bấm VÀO PHÒNG BLUETOOTH trên máy họ")
+            client.startAdvertising(code, SERVICE_ID, lifecycleCb,
+                AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnFailureListener { e -> setStatus("Lỗi mở phòng: ${e.message}") }
+        } else {
+            val code = codeInput.text.toString().trim()
+            roomCode = code
+            wantCode = code
+            isHost = false
+            setStatus("Đang tìm phòng $code...\nBật Bluetooth và đứng gần máy chủ phòng")
+            client.startDiscovery(SERVICE_ID, discoveryCb,
+                DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnFailureListener { e -> setStatus("Lỗi tìm phòng: ${e.message}") }
+        }
+    }
+
+    private fun stopNearby() {
+        try {
+            connClient?.stopAdvertising()
+            connClient?.stopDiscovery()
+            connClient?.stopAllEndpoints()
+        } catch (e: Exception) { }
+        nearbyEndpoint = null
+    }
+
+    private val lifecycleCb = object : ConnectionLifecycleCallback() {
+        override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+            if (info.endpointName != wantCode || nearbyEndpoint != null) {
+                connClient?.rejectConnection(endpointId)
+                return
+            }
+            connClient?.acceptConnection(endpointId, payloadCb)
+        }
+
+        override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+            if (result.status.isSuccess) {
+                nearbyEndpoint = endpointId
+                try {
+                    connClient?.stopAdvertising()
+                    connClient?.stopDiscovery()
+                } catch (e: Exception) { }
+                onNearbyConnected()
+            } else {
+                setStatus("Kết nối thất bại (mã ${result.status.statusCode}). Hãy thử lại.")
+            }
+        }
+
+        override fun onDisconnected(endpointId: String) {
+            if (endpointId == nearbyEndpoint) {
+                nearbyEndpoint = null
+                oppConnected = false
+                netMsg = "Mất kết nối Bluetooth"
+            }
+        }
+    }
+
+    private val discoveryCb = object : EndpointDiscoveryCallback() {
+        override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+            if (info.endpointName == wantCode && nearbyEndpoint == null) {
+                setStatus("Đã thấy phòng $wantCode, đang kết nối...")
+                connClient?.requestConnection(wantCode, endpointId, lifecycleCb)
+                    ?.addOnFailureListener { e -> setStatus("Lỗi kết nối: ${e.message}") }
+            }
+        }
+
+        override fun onEndpointLost(endpointId: String) { }
+    }
+
+    private val payloadCb = object : PayloadCallback() {
+        override fun onPayloadReceived(endpointId: String, payload: Payload) {
+            if (payload.type != Payload.Type.BYTES) return
+            val bytes = payload.asBytes() ?: return
+            try {
+                val o = JSONObject(String(bytes))
+                oppYaw = o.optDouble("yaw", 0.0).toFloat()
+                oppPitch = o.optDouble("pitch", 0.0).toFloat()
+                oppHits = o.optInt("hits", 0)
+                oppPx = o.optDouble("px", 0.0).toFloat()
+                oppPy = o.optDouble("py", 0.0).toFloat()
+                oppPz = o.optDouble("pz", 0.0).toFloat()
+                oppRdy = o.optInt("rdy", 0)
+                lastRecv = System.currentTimeMillis()
+                oppConnected = true
+            } catch (e: Exception) { }
+        }
+
+        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) { }
+    }
+
+    private fun onNearbyConnected() {
+        useNearby = true
+        shared = true
+        syncManual = true
+        netMsg = ""
+        oppConnected = true
+        lastRecv = System.currentTimeMillis()
+        netRunning = true
+        val gen = netGen
+        startGame(2)
+        Thread { nearbyLoop(gen) }.start()
+    }
+
+    private fun nearbyLoop(gen: Int) {
+        while (netRunning && gen == netGen) {
+            try {
+                val ep = nearbyEndpoint
+                if (ep != null) {
+                    val msg = JSONObject()
+                        .put("yaw", myYaw.toDouble())
+                        .put("pitch", myPitch.toDouble())
+                        .put("hits", myHits)
+                        .put("px", myPx.toDouble())
+                        .put("py", myPy.toDouble())
+                        .put("pz", myPz.toDouble())
+                        .put("rdy", myRdy).toString()
+                    connClient?.sendPayload(ep, Payload.fromBytes(msg.toByteArray()))
+                }
+                oppConnected = nearbyEndpoint != null && System.currentTimeMillis() - lastRecv < 3000
+                Thread.sleep(66)
+            } catch (e: InterruptedException) {
+                return
+            } catch (e: Exception) { }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopNearby()
+    }
+
     // ---------- Mạng (Firebase Realtime Database qua REST) ----------
     private fun http(method: String, path: String, body: String?): String {
         val c = URL(dbUrl + path).openConnection() as HttpURLConnection
@@ -507,6 +742,9 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     private fun beginOnline(url: String, codeIn: String, host: Boolean, sharedHost: Boolean) {
         getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("url", url).apply()
         setStatus("Đang kết nối...")
+        stopNearby()
+        useNearby = false
+        syncManual = false
         dbUrl = url
         isHost = host
         netGen++
@@ -657,6 +895,15 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     }
 
     override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+        if (c == 2) {
+            if (r.isNotEmpty() && r.all { it == PackageManager.PERMISSION_GRANTED }) {
+                runNearby()
+            } else {
+                pendingNearby = 0
+                setStatus("Chưa cấp đủ quyền Bluetooth / thiết bị lân cận.\nVào Cài đặt > Ứng dụng > AR Shooter > Quyền để bật.")
+            }
+            return
+        }
         if (r.isEmpty() || r[0] != PackageManager.PERMISSION_GRANTED) {
             showError("Cần cấp quyền Camera cho app. Vào Cài đặt > Ứng dụng > AR Shooter > Quyền để bật.")
         }
@@ -873,6 +1120,72 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             return true
         }
 
+        private val gRect = RectF()
+        private val gPath = Path()
+
+        // Con ma dễ thương: thân trắng, mắt tròn, má hồng, bồng bềnh; bị ngắm trúng thì "giật mình"
+        private fun drawGhost(c: Canvas, x: Float, y: Float, r: Float, u: Float, aimed: Boolean) {
+            val t = System.currentTimeMillis() / 1000f
+            val bob = sin(t * 3f + x * 0.01f) * r * 0.06f
+            val headR = r * 0.9f
+            val bodyCy = y - r * 0.1f + bob
+            val bottom = bodyCy + headR
+            val waveH = headR * 0.12f
+
+            gPath.reset()
+            gRect.set(x - headR, bodyCy - headR, x + headR, bodyCy + headR)
+            gPath.moveTo(x - headR, bodyCy)
+            gPath.arcTo(gRect, 180f, 180f)
+            gPath.lineTo(x + headR, bottom)
+            val n = 3
+            val w = 2f * headR / n
+            var px = x + headR
+            for (i in 0 until n) {
+                val ctrlY = if (i % 2 == 0) bottom + waveH * 2f else bottom - waveH * 2f
+                gPath.quadTo(px - w / 2f, ctrlY, px - w, bottom)
+                px -= w
+            }
+            gPath.close()
+
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(245, 255, 255, 255)
+            c.drawPath(gPath, p)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 4f * u
+            p.color = if (aimed) Color.rgb(255, 120, 150) else Color.rgb(170, 200, 255)
+            c.drawPath(gPath, p)
+
+            // mắt
+            val ex = headR * 0.36f
+            val ey = bodyCy - headR * 0.08f
+            val er = headR * (if (aimed) 0.19f else 0.14f)
+            p.style = Paint.Style.FILL
+            p.color = Color.rgb(40, 40, 60)
+            c.drawCircle(x - ex, ey, er, p)
+            c.drawCircle(x + ex, ey, er, p)
+            p.color = Color.WHITE
+            c.drawCircle(x - ex + er * 0.3f, ey - er * 0.3f, er * 0.35f, p)
+            c.drawCircle(x + ex + er * 0.3f, ey - er * 0.3f, er * 0.35f, p)
+
+            // má hồng
+            p.color = Color.argb(150, 255, 140, 170)
+            c.drawCircle(x - headR * 0.62f, bodyCy + headR * 0.22f, headR * 0.14f, p)
+            c.drawCircle(x + headR * 0.62f, bodyCy + headR * 0.22f, headR * 0.14f, p)
+
+            // miệng
+            if (aimed) {
+                p.color = Color.rgb(40, 40, 60)
+                c.drawCircle(x, bodyCy + headR * 0.3f, headR * 0.1f, p)
+            } else {
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = 3.5f * u
+                p.color = Color.rgb(40, 40, 60)
+                gRect.set(x - headR * 0.14f, bodyCy + headR * 0.08f, x + headR * 0.14f, bodyCy + headR * 0.32f)
+                c.drawArc(gRect, 0f, 180f, false, p)
+                p.style = Paint.Style.FILL
+            }
+        }
+
         private fun bar(c: Canvas, x: Float, y: Float, w: Float, h: Float, pct: Int, col: Int, label: String, u: Float) {
             p.style = Paint.Style.FILL
             p.color = Color.DKGRAY; c.drawRect(x, y, x + w, y + h, p)
@@ -898,6 +1211,10 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
         private fun sharedHint(): String {
             if (!shared) return ""
+            if (syncManual) {
+                if (sharedState == 3) return if (oppRdy == 1) "" else "Đã đồng bộ!\nĐợi đối thủ bấm ĐỒNG BỘ..."
+                return "Đứng sát cạnh đối thủ, cùng nhìn một hướng\nrồi CẢ HAI cùng bấm ĐỒNG BỘ"
+            }
             if (sharedState == 3) {
                 return if (oppRdy == 1) "" else "Đã đồng bộ mốc!\nĐợi đối thủ đồng bộ..."
             }
@@ -918,15 +1235,20 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             val m = mode
 
             // Nút ĐẶT MỐC: chỉ chủ phòng, sau khi quét đủ 8 giây
-            val showAnchor = m == 2 && shared && isHost && sharedState == 1 &&
-                scanStartMs != 0L && System.currentTimeMillis() - scanStartMs >= 8000L
+            val showAnchor = m == 2 && shared && sharedState == 1 && (syncManual ||
+                (isHost && scanStartMs != 0L && System.currentTimeMillis() - scanStartMs >= 8000L))
             val isShown = anchorBtn.visibility == View.VISIBLE
             if (showAnchor != isShown) {
-                anchorBtn.post { anchorBtn.visibility = if (showAnchor) View.VISIBLE else View.GONE }
+                anchorBtn.post {
+                    anchorBtn.text = if (syncManual) "ĐỒNG BỘ" else "ĐẶT MỐC"
+                    anchorBtn.visibility = if (showAnchor) View.VISIBLE else View.GONE
+                }
             }
 
             if (m != 0) {
                 val u = width / 1080f
+                val aimX = width / 2f
+                val aimY = height / 2f
                 for (d in dots) {
                     if (d.kind == 2) {
                         p.style = Paint.Style.FILL
@@ -942,10 +1264,12 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         p.textAlign = Paint.Align.CENTER
                         c.drawText("ĐỐI THỦ " + String.format("%.1f", d.d) + "m", d.x, d.y - d.r - 14f * u, p)
                         p.textAlign = Paint.Align.LEFT
-                    } else {
+                    } else if (d.kind == 1) {
                         p.style = Paint.Style.FILL
-                        p.color = if (d.kind == 1) Color.argb(210, 40, 120, 255) else Color.argb(200, 220, 50, 50)
+                        p.color = Color.argb(210, 40, 120, 255)
                         c.drawCircle(d.x, d.y, d.r, p)
+                    } else {
+                        drawGhost(c, d.x, d.y, d.r, u, hypot(d.x - aimX, d.y - aimY) < d.r)
                     }
                 }
 
