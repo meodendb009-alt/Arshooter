@@ -365,7 +365,10 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     }
 
     private fun setStatus(msg: String) {
-        runOnUiThread { statusTv.text = msg }
+        runOnUiThread {
+            statusTv.text = msg
+            menuScroll.post { menuScroll.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     private fun readUrl(): String? {
@@ -591,13 +594,30 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             return
         }
         pendingNearby = if (hostRole) 1 else 2
-        val perms = nearbyPerms()
-        if (perms.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+        val declared = declaredPerms()
+        val perms = nearbyPerms().filter { declared.isEmpty() || it in declared }
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
             runNearby()
         } else {
-            setStatus("Hãy cho phép quyền Bluetooth / thiết bị lân cận")
-            requestPermissions(perms, 2)
+            setStatus("Đang xin quyền: " + missing.joinToString(", ") { it.substringAfterLast('.') })
+            requestPermissions(missing.toTypedArray(), 2)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun declaredPerms(): Set<String> {
+        return try {
+            val pi = packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+            (pi.requestedPermissions ?: emptyArray()).toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun isCorePerm(name: String): Boolean {
+        return name.endsWith("BLUETOOTH_SCAN") || name.endsWith("BLUETOOTH_ADVERTISE") ||
+            name.endsWith("BLUETOOTH_CONNECT") || name.endsWith("ACCESS_FINE_LOCATION")
     }
 
     private fun runNearby() {
@@ -616,6 +636,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             setStatus("Đang mở phòng $code...\nBáo mã này cho người kia rồi bấm VÀO PHÒNG BLUETOOTH trên máy họ")
             client.startAdvertising(code, SERVICE_ID, lifecycleCb,
                 AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnSuccessListener { setStatus("Phòng $code đã mở.\nĐọc mã $code cho người kia, rồi bấm VÀO PHÒNG BLUETOOTH trên máy họ.\nMàn hình sẽ tự vào game khi hai máy nối được.") }
                 .addOnFailureListener { e -> setStatus("Lỗi mở phòng: ${e.message}") }
         } else {
             val code = codeInput.text.toString().trim()
@@ -625,6 +646,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             setStatus("Đang tìm phòng $code...\nBật Bluetooth và đứng gần máy chủ phòng")
             client.startDiscovery(SERVICE_ID, discoveryCb,
                 DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build())
+                .addOnSuccessListener { setStatus("Đang tìm phòng $code...\nĐứng gần máy chủ phòng và giữ app mở.") }
                 .addOnFailureListener { e -> setStatus("Lỗi tìm phòng: ${e.message}") }
         }
     }
@@ -920,11 +942,16 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
     override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
         if (c == 2) {
-            if (r.isNotEmpty() && r.all { it == PackageManager.PERMISSION_GRANTED }) {
+            val denied = ArrayList<String>()
+            for (i in p.indices) {
+                if (i >= r.size || r[i] != PackageManager.PERMISSION_GRANTED) denied.add(p[i])
+            }
+            if (denied.none { isCorePerm(it) }) {
                 runNearby()
             } else {
                 pendingNearby = 0
-                setStatus("Chưa cấp đủ quyền Bluetooth / thiết bị lân cận.\nVào Cài đặt > Ứng dụng > AR Shooter > Quyền để bật.")
+                setStatus("Chưa được cấp: " + denied.joinToString(", ") { it.substringAfterLast('.') } +
+                    "\nVào Cài đặt > Ứng dụng > AR Shooter > Quyền > Thiết bị ở gần để bật, rồi bấm lại.")
             }
             return
         }
