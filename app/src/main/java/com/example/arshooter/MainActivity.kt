@@ -10,7 +10,9 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.SoundPool
 import android.media.ToneGenerator
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
@@ -38,6 +40,7 @@ import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
@@ -51,11 +54,13 @@ import kotlin.random.Random
 class Enemy(var x: Float, var y: Float, var z: Float) {
     var sx = 0f; var sy = 0f; var sr = -1f; var d = 0f
     var chewing = false
+    var hp = 1
+    var phase = Random.nextFloat() * 6.28f
 }
 // Mũi tên cảnh báo ma ngoài màn hình (dx, dy là hướng trên màn hình)
 class Warn(val dx: Float, val dy: Float, val chewing: Boolean)
 // kind: 0 ma, 1 đối thủ ảo, 2 đối thủ thật (Cloud Anchors), 3 ma đang gặm máu
-class Dot(val x: Float, val y: Float, val r: Float, val kind: Int, val d: Float = 0f)
+class Dot(val x: Float, val y: Float, val r: Float, val kind: Int, val d: Float = 0f, val hp: Int = 1)
 
 class MainActivity : Activity(), GLSurfaceView.Renderer {
     private var session: Session? = null
@@ -85,6 +90,10 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     @Volatile private var alarmInt = 0f
     private var hpF = 100f
     private var tone: ToneGenerator? = null
+    private var sp: SoundPool? = null
+    private var shotId = 0
+    private var biteId = 0
+    @Volatile private var soundsReady = 0
 
     // ----- Online -----
     @Volatile private var myHits = 0
@@ -156,6 +165,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        initSounds()
         val prefs = getSharedPreferences("crash", MODE_PRIVATE)
         val oldLog = prefs.getString("log", null)
         Thread.setDefaultUncaughtExceptionHandler { _, e ->
@@ -217,6 +227,146 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                 vib.vibrate(ms)
             }
         } catch (e: Exception) { }
+    }
+
+    // ---------- 12 cấp độ khó tăng dần ----------
+    private val KILLS_PER_LEVEL = 8
+    @Volatile private var level = 1
+    @Volatile private var kills = 0
+    @Volatile private var won = false
+    @Volatile private var bannerUntil = 0L
+    @Volatile private var startLevel = 1
+    private var gameT = 0f
+
+    private fun spawnInterval() = max(0.7f, 2.2f - (level - 1) * 0.14f)   // giây giữa hai lần xuất hiện
+    private fun maxGhosts() = 3 + (level - 1) * 4 / 5                       // số ma tối đa cùng lúc
+    private fun ghostSpeed() = 0.25f + (level - 1) * 0.059f                 // m/giây
+    private fun drainPerGhost() = 1f + (level - 1) * 0.09f                  // % máu mỗi giây mỗi con
+    private fun sizeScale() = 1f - (level - 1) * 0.035f                     // ma nhỏ dần
+    private fun ghostHp() = 1 + (level - 1) / 4                             // số phát để hạ: 1, 2, 3
+    private fun spawnDist() = 3.5f - (level - 1) * 0.09f                    // ma xuất hiện gần dần
+    private fun weaveAmt() = if (level < 5) 0f else 0.6f + (level - 5) * 0.12f  // bay ngoằn ngoèo
+
+    private fun levelHint(l: Int): String = when (l) {
+        1 -> "Diệt 8 con ma để lên cấp"
+        5 -> "Ma cần 2 phát để hạ và bay ngoằn ngoèo!"
+        9 -> "Ma cần 3 phát để hạ!"
+        12 -> "Cấp cuối cùng! Cố lên!"
+        else -> "Ma nhanh hơn, nhiều hơn, nhỏ hơn"
+    }
+
+    private fun onKill() {
+        kills++
+        if (kills >= KILLS_PER_LEVEL) {
+            if (level >= 12) {
+                won = true
+                enemies.clear()
+                alarmLevel = 0
+            } else {
+                level++
+                kills = 0
+                enemies.clear()
+                hpF = min(100f, hpF + 20f)          // thưởng hồi 20% máu khi lên cấp
+                hp = ceil(hpF).toInt()
+                spawnT = -2f
+                bannerUntil = System.currentTimeMillis() + 2500L
+                alarmLevel = 0
+            }
+        }
+    }
+
+    // ---------- Âm thanh tự tạo bằng code: tiếng súng và tiếng cắn ----------
+    private fun makeShotPcm(): ShortArray {
+        val sr = 22050
+        val n = (sr * 0.28f).toInt()
+        val out = ShortArray(n)
+        val rnd = java.util.Random(7)
+        var lp = 0f
+        var phase = 0.0
+        for (i in 0 until n) {
+            val t = i / sr.toFloat()
+            val noise = rnd.nextFloat() * 2f - 1f
+            lp += 0.35f * (noise - lp)
+            val crack = noise * exp(-t * 90f)            // tiếng "đoàng" sắc ở đầu
+            val body = lp * exp(-t * 14f)                // thân tiếng nổ trầm
+            val f = 45f + 150f * exp(-t * 18f)           // tiếng bịch tụt tần số
+            phase += 2.0 * PI * f / sr
+            val thump = sin(phase).toFloat() * exp(-t * 16f)
+            var v = 0.5f * crack + 1.1f * body + 0.6f * thump
+            if (v > 1f) v = 1f
+            if (v < -1f) v = -1f
+            out[i] = (v * 30000f).toInt().toShort()
+        }
+        return out
+    }
+
+    private fun makeBitePcm(): ShortArray {
+        val sr = 22050
+        val n = (sr * 0.36f).toInt()
+        val out = ShortArray(n)
+        val rnd = java.util.Random(11)
+        var prev = 0f
+        val starts = floatArrayOf(0f, 0.17f)          // hai cú cắn "rộp rộp"
+        for (i in 0 until n) {
+            val t = i / sr.toFloat()
+            val noise = rnd.nextFloat() * 2f - 1f
+            val hi = noise - prev
+            prev = noise
+            var v = 0f
+            for (st in starts) {
+                val tt = t - st
+                if (tt >= 0f && tt < 0.12f) {
+                    val env = exp(-tt * 38f) * min(1f, tt * 800f)
+                    val thud = sin(2.0 * PI * 120.0 * tt.toDouble()).toFloat() * exp(-tt * 30f)
+                    v += 0.5f * hi * env + 0.7f * thud
+                }
+            }
+            if (v > 1f) v = 1f
+            if (v < -1f) v = -1f
+            out[i] = (v * 28000f).toInt().toShort()
+        }
+        return out
+    }
+
+    private fun writeWav(file: File, pcm: ShortArray, sr: Int) {
+        val dataLen = pcm.size * 2
+        val bb = ByteBuffer.allocate(44 + dataLen).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray()); bb.putInt(36 + dataLen); bb.put("WAVE".toByteArray())
+        bb.put("fmt ".toByteArray()); bb.putInt(16)
+        bb.putShort(1.toShort()); bb.putShort(1.toShort())
+        bb.putInt(sr); bb.putInt(sr * 2)
+        bb.putShort(2.toShort()); bb.putShort(16.toShort())
+        bb.put("data".toByteArray()); bb.putInt(dataLen)
+        for (x in pcm) bb.putShort(x)
+        file.writeBytes(bb.array())
+    }
+
+    private fun initSounds() {
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val pool = SoundPool.Builder().setMaxStreams(8).setAudioAttributes(attrs).build()
+            pool.setOnLoadCompleteListener { _, _, status ->
+                if (status == 0) soundsReady++
+            }
+            val f1 = File(cacheDir, "shot.wav")
+            writeWav(f1, makeShotPcm(), 22050)
+            val f2 = File(cacheDir, "bite.wav")
+            writeWav(f2, makeBitePcm(), 22050)
+            shotId = pool.load(f1.absolutePath, 1)
+            biteId = pool.load(f2.absolutePath, 1)
+            sp = pool
+        } catch (e: Exception) { }
+    }
+
+    private fun playShot() {
+        if (soundsReady >= 2) sp?.play(shotId, 1f, 1f, 1, 0, 0.94f + Random.nextFloat() * 0.12f)
+    }
+
+    private fun playBite() {
+        if (soundsReady >= 2) sp?.play(biteId, 0.95f, 0.95f, 1, 0, 0.95f + Random.nextFloat() * 0.1f)
     }
 
     // ---------- Báo động: bíp + rung ----------
@@ -324,6 +474,25 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
         menu.addView(btn("CHƠI 1 NGƯỜI") { stopNearby(); startGame(1) }, lp(20))
 
+        val levelTv = TextView(this)
+        levelTv.text = "Cấp bắt đầu: $startLevel (1-12)"
+        levelTv.setTextColor(Color.WHITE); levelTv.textSize = 16f; levelTv.gravity = Gravity.CENTER
+        val minus = btn("−") {
+            if (startLevel > 1) startLevel--
+            levelTv.text = "Cấp bắt đầu: $startLevel (1-12)"
+        }
+        val plus = btn("+") {
+            if (startLevel < 12) startLevel++
+            levelTv.text = "Cấp bắt đầu: $startLevel (1-12)"
+        }
+        val levelRow = LinearLayout(this)
+        levelRow.orientation = LinearLayout.HORIZONTAL
+        levelRow.gravity = Gravity.CENTER
+        levelRow.addView(minus, LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
+        levelRow.addView(levelTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        levelRow.addView(plus, LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
+        menu.addView(levelRow, lp(8))
+
         menu.addView(label("Chơi 2 người qua Bluetooth (không cần Internet)"), lp(28))
         menu.addView(btn("TẠO PHÒNG BLUETOOTH") { beginNearby(true) }, lp(8))
 
@@ -420,6 +589,9 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             hp = 100; score = 0; myHits = 0; oppHits = 0; result = 0
             oppSr = -1f; startYawSet = false; spawnT = 0f
             hpF = 100f; alarmLevel = 0; warns = emptyList()
+            level = if (m == 1) startLevel else 1
+            kills = 0; won = false; gameT = 0f
+            bannerUntil = if (m == 1) System.currentTimeMillis() + 2500L else 0L
             dots = emptyList()
             resetShared()
             if (m != 2) { shared = false; syncManual = false }
@@ -764,6 +936,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         super.onDestroy()
         stopNearby()
         try { tone?.release() } catch (e: Exception) { }
+        try { sp?.release() } catch (e: Exception) { }
     }
 
     // ---------- Mạng (Firebase Realtime Database qua REST) ----------
@@ -1033,15 +1206,18 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             var lvl = 0
             var inten = 0f
             val wl = ArrayList<Warn>()
-            if (hp > 0) {
+            if (hp > 0 && !won) {
                 spawnT += dt
-                if (spawnT > 1.5f && enemies.size < 8) {
+                gameT += dt
+                if (spawnT > spawnInterval() && enemies.size < maxGhosts()) {
                     spawnT = 0f
                     val a = Random.nextFloat() * 2f * PI.toFloat()
-                    val d = 3f + Random.nextFloat() * 2f
+                    val d = spawnDist() + Random.nextFloat() * 1.5f
                     val w = cam.pose.transformPoint(
                         floatArrayOf(d * sin(a), Random.nextFloat() * 0.8f - 0.4f, -d * cos(a)))
-                    enemies.add(Enemy(w[0], w[1], w[2]))
+                    val ne = Enemy(w[0], w[1], w[2])
+                    ne.hp = ghostHp()
+                    enemies.add(ne)
                 }
                 var drain = 0f
                 var nearest = 99f
@@ -1054,12 +1230,23 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                     if (dist > 0.8f) {
                         // còn xa: bay lại gần
                         e.chewing = false
-                        val k = 0.35f * dt / dist
+                        val sp0 = ghostSpeed()
+                        val k = sp0 * dt / dist
                         e.x += dx * k; e.y += dy * k; e.z += dz * k
+                        // các cấp cao: ma bay ngoằn ngoèo, khó ngắm hơn
+                        val wv = weaveAmt()
+                        if (wv > 0f) {
+                            val hl = sqrt(dx * dx + dz * dz)
+                            if (hl > 0.05f) {
+                                val side = sin(gameT * 2.2f + e.phase) * wv * sp0 * dt
+                                e.x += (-dz / hl) * side
+                                e.z += (dx / hl) * side
+                            }
+                        }
                     } else {
                         // đã tới nơi: dừng lại gặm máu, mỗi con 1% mỗi giây
                         e.chewing = true
-                        drain += 1f
+                        drain += drainPerGhost()
                     }
                     if (dist < nearest) nearest = dist
                     val q = FloatArray(4)
@@ -1067,7 +1254,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                     if (q[3] > 0f) {
                         e.sx = (q[0] / q[3] + 1f) / 2f * vw
                         e.sy = (1f - q[1] / q[3]) / 2f * vh
-                        e.sr = vw * 0.1f / max(dist, 0.3f) * 3f
+                        e.sr = vw * 0.1f / max(dist, 0.3f) * 3f * sizeScale()
                     } else e.sr = -1f
                     if (dist < 3.5f) {
                         val onScreen = e.sr > 0f && e.sx >= 0f && e.sx <= vw && e.sy >= 0f && e.sy <= vh
@@ -1092,7 +1279,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             alarmInt = inten
             warns = wl
             val list = ArrayList<Dot>()
-            for (e in enemies) if (e.sr > 0f) list.add(Dot(e.sx, e.sy, e.sr, if (e.chewing) 3 else 0))
+            for (e in enemies) if (e.sr > 0f) list.add(Dot(e.sx, e.sy, e.sr, if (e.chewing) 3 else 0, 0f, e.hp))
             dots = list
         } else {
             // Hướng nhìn của mình (gửi cho đối thủ)
@@ -1174,15 +1361,24 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             if (m == 0 || t - lastShot < 180_000_000L) return@queueEvent
             val cx = vw / 2f; val cy = vh / 2f
             if (m == 1) {
-                if (hp <= 0) return@queueEvent
+                if (hp <= 0 || won) return@queueEvent
                 lastShot = t
+                playShot()
                 val hit = enemies
                     .filter { it.sr > 0 && hypot(it.sx - cx, it.sy - cy) < it.sr }
                     .minByOrNull { it.d }
-                if (hit != null) { enemies.remove(hit); score++ }
-            } else if (result == 0 && oppConnected && oppSr > 0f) {
+                if (hit != null) {
+                    hit.hp -= 1
+                    if (hit.hp <= 0) {
+                        enemies.remove(hit)
+                        score++
+                        onKill()
+                    }
+                }
+            } else if (result == 0) {
                 lastShot = t
-                if (hypot(oppSx - cx, oppSy - cy) < oppSr) myHits++
+                playShot()
+                if (oppConnected && oppSr > 0f && hypot(oppSx - cx, oppSy - cy) < oppSr) myHits++
             }
         }
     }
@@ -1193,8 +1389,12 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
             if (e.action == MotionEvent.ACTION_DOWN) {
-                if (mode == 1 && hp <= 0) {
-                    glView.queueEvent { enemies.clear(); hp = 100; hpF = 100f; score = 0; alarmLevel = 0 }
+                if (mode == 1 && (hp <= 0 || won)) {
+                    glView.queueEvent {
+                        enemies.clear(); hp = 100; hpF = 100f; score = 0; alarmLevel = 0
+                        level = startLevel; kills = 0; won = false; gameT = 0f; spawnT = 0f
+                        bannerUntil = System.currentTimeMillis() + 2500L
+                    }
                 } else if (mode == 2 && result != 0) {
                     leaveGame()
                 }
@@ -1207,6 +1407,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         private val vigPaint = Paint()
         private var lastAlarmFx = 0L
         private var wasDead = false
+        private var lastBiteFx = 0L
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             val rad = hypot(w / 2f, h / 2f)
@@ -1216,7 +1417,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         }
 
         // Con ma dễ thương: thân trắng, mắt tròn, má hồng, bồng bềnh; bị ngắm trúng thì "giật mình"
-        private fun drawGhost(c: Canvas, x0: Float, y: Float, r: Float, u: Float, aimed: Boolean, chewing: Boolean) {
+        private fun drawGhost(c: Canvas, x0: Float, y: Float, r: Float, u: Float, aimed: Boolean, chewing: Boolean, hpLeft: Int = 1) {
             val t = (System.currentTimeMillis() % 100000L) / 1000f
             val x = x0 + (if (chewing) sin(t * 40f) * r * 0.03f else 0f)
             val bob = sin(t * 3f + x * 0.01f) * r * 0.06f
@@ -1241,7 +1442,11 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             gPath.close()
 
             p.style = Paint.Style.FILL
-            p.color = Color.argb(245, 255, 255, 255)
+            p.color = when (hpLeft) {
+                1 -> Color.argb(245, 255, 255, 255)
+                2 -> Color.argb(245, 226, 205, 255)
+                else -> Color.argb(245, 196, 160, 240)
+            }
             c.drawPath(gPath, p)
             p.style = Paint.Style.STROKE
             p.strokeWidth = 4f * u
@@ -1299,6 +1504,19 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             }
         }
 
+        // Màn hình thắng sau khi vượt cả 12 cấp
+        private fun drawVictory(c: Canvas, u: Float) {
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(150, 0, 0, 0)
+            c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+            drawGhost(c, width * 0.22f, height * 0.26f, 62f * u, u, false, false)
+            drawGhost(c, width * 0.78f, height * 0.26f, 62f * u, u, false, false)
+            center(c, "CHIẾN THẮNG!", height * 0.38f, 96f * u, Color.YELLOW)
+            center(c, "Bạn đã vượt qua cả 12 cấp độ", height * 0.38f + 80f * u, 40f * u, Color.WHITE)
+            center(c, "Điểm: $score", height * 0.38f + 150f * u, 52f * u, Color.GREEN)
+            center(c, "Chạm để chơi lại", height * 0.38f + 220f * u, 38f * u, Color.LTGRAY)
+        }
+
         // Ngôi mộ hiện lên khi người chơi chết
         private fun drawTomb(c: Canvas, u: Float, title: String, sub: String, hint: String) {
             val cx = width / 2f
@@ -1350,7 +1568,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             c.drawText("R.I.P", cx, y0 + 262f * u, p)
             p.isFakeBoldText = false
             if (sub.isNotEmpty()) {
-                p.textSize = 42f * u
+                p.textSize = 36f * u
                 c.drawText(sub, cx, y0 + 330f * u, p)
             }
             p.textAlign = Paint.Align.LEFT
@@ -1442,6 +1660,10 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         lastAlarmFx = tNow
                         alarmFx(lvl == 2)
                     }
+                    if (lvl == 2 && tNow - lastBiteFx > 550L) {
+                        lastBiteFx = tNow
+                        playBite()
+                    }
                 }
                 val dead = (m == 1 && hp <= 0) || (m == 2 && result == 2)
                 if (dead && !wasDead) buzz(400L)
@@ -1468,7 +1690,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         p.color = Color.argb(210, 40, 120, 255)
                         c.drawCircle(d.x, d.y, d.r, p)
                     } else {
-                        drawGhost(c, d.x, d.y, d.r, u, hypot(d.x - aimX, d.y - aimY) < d.r, d.kind == 3)
+                        drawGhost(c, d.x, d.y, d.r, u, hypot(d.x - aimX, d.y - aimY) < d.r, d.kind == 3, d.hp)
                     }
                 }
 
@@ -1512,7 +1734,17 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                     bar(c, 40f * u, 110f * u, 400f * u, 36f * u, h, myCol, "Máu", u)
                     p.color = Color.WHITE; p.textSize = 34f * u; p.style = Paint.Style.FILL
                     c.drawText("Điểm: $score", 40f * u, 110f * u + 36f * u + 80f * u, p)
-                    if (hp <= 0) drawTomb(c, u, "BẠN BỊ MA GẶM MẤT RỒI!", "Điểm: $score", "Chạm để chơi lại")
+                    c.drawText("Cấp $level/12", 40f * u, 272f * u, p)
+                    p.color = Color.DKGRAY
+                    c.drawRect(40f * u, 288f * u, 440f * u, 302f * u, p)
+                    p.color = Color.rgb(255, 200, 0)
+                    c.drawRect(40f * u, 288f * u, 40f * u + 400f * u * kills / KILLS_PER_LEVEL, 302f * u, p)
+                    if (hp > 0 && !won && System.currentTimeMillis() < bannerUntil) {
+                        center(c, "CẤP $level", height * 0.36f, 100f * u, Color.YELLOW)
+                        center(c, levelHint(level), height * 0.36f + 70f * u, 38f * u, Color.WHITE)
+                    }
+                    if (won) drawVictory(c, u)
+                    else if (hp <= 0) drawTomb(c, u, "BẠN BỊ MA GẶM MẤT RỒI!", "Cấp $level - $score điểm", "Chạm để chơi lại")
                 } else {
                     bar(c, 40f * u, 110f * u, 400f * u, 36f * u, h, myCol, "Bạn", u)
                     val oh = (100 - 10 * myHits).coerceIn(0, 100)
